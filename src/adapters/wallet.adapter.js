@@ -24,7 +24,6 @@ class Wallet {
     this.openWallet = this.openWallet.bind(this)
     this.instanceWallet = this.instanceWallet.bind(this)
     this.incrementNextAddress = this.incrementNextAddress.bind(this)
-    this.getKeyPair = this.getKeyPair.bind(this)
     this.optimize = this.optimize.bind(this)
     this.getBalance = this.getBalance.bind(this)
   }
@@ -175,43 +174,6 @@ class Wallet {
     }
   }
 
-  // This method returns an object that contains a private key WIF, public address,
-  // and the index of the HD wallet that the key pair was generated from.
-  // TODO: Allow input integer. If input is used, use that as the index. If no
-  // input is provided, then call incrementNextAddress().
-  async getKeyPair (hdIndex = 0) {
-    try {
-      if (!hdIndex) {
-        // Increment the HD index and generate a new key pair.
-        hdIndex = await this.incrementNextAddress()
-      }
-
-      const mnemonic = this.bchWallet.walletInfo.mnemonic
-
-      // root seed buffer
-      const rootSeed = await this.bchWallet.bchjs.Mnemonic.toSeed(mnemonic)
-      const masterHDNode = this.bchWallet.bchjs.HDNode.fromSeed(rootSeed)
-
-      // HDNode of BIP44 account
-      // const account = this.bchWallet.bchjs.HDNode.derivePath(masterHDNode, "m/44'/245'/0'")
-      const childNode = masterHDNode.derivePath(`m/44'/245'/0'/0/${hdIndex}`)
-      const cashAddress = this.bchWallet.bchjs.HDNode.toCashAddress(childNode)
-      console.log('Generating a new key pair for cashAddress: ', cashAddress)
-
-      const wif = this.bchWallet.bchjs.HDNode.toWIF(childNode)
-
-      const outObj = {
-        cashAddress,
-        wif,
-        hdIndex
-      }
-      return outObj
-    } catch (err) {
-      console.error('Error in getKeyPair()')
-      throw err
-    }
-  }
-
   // Optimize the wallet by consolidating the UTXOs.
   async optimize () {
     const UTXO_THREASHOLD = 7
@@ -225,23 +187,12 @@ class Wallet {
     return true
   }
 
-  // Get the balance of the wallet in sats and PSF tokens.
-  // This function is called by the GET /entry/balance controller.
+  // Get the BCH balance of the wallet, in sats.
   async getBalance () {
     const balance = await this.bchWallet.getBalance()
     // console.log('balance: ', balance)
-    const tokens = await this.bchWallet.listTokens()
-    // console.log('tokens: ', tokens)
-    // Find the array entry for the PSF token
-    const psfTokens = tokens.find(x => x.tokenId === '38e97c5d7d3585a2cbf3f9580c82ca33985f9cb0845d4dcce220cb709f9538b0')
-    // console.log('psfTokens: ', psfTokens)
-    let psfBalance = 0
-    if (psfTokens) {
-      psfBalance = psfTokens.qty
-    }
     const outObj = {
       satBalance: balance,
-      psfBalance,
       success: true
     }
     return outObj
