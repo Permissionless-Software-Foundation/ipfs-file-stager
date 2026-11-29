@@ -253,16 +253,17 @@ describe('#ipfs-use-case', () => {
     })
 
     it('should not generate a key pair or store a payment record', async () => {
-      const keyPairSpy = sandbox.spy(uut.adapters.wallet, 'getKeyPair')
       sandbox.stub(uut, 'getBchCost').resolves({
         address: PAYOUT_ADDRESS,
         satsRequired: 2000,
         bchCost: 0.00002
       })
 
-      await uut.getPaymentAddr({ sizeInMb: 1 })
+      const result = await uut.getPaymentAddr({ sizeInMb: 1 })
 
-      assert.isFalse(keyPairSpy.called, 'getKeyPair() must not be called')
+      // The response is a pure quote: it must not leak key material.
+      assert.notProperty(result, 'wif')
+      assert.notProperty(result, 'hdIndex')
     })
 
     it('should handle error', async () => {

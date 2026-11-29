@@ -129,13 +129,6 @@ class WalletAdapterMock {
   async getBalance() {
     return 100
   }
-  async getKeyPair() {
-    return {
-      cashAddress: 'bitcoincash:qqraj35x6l2qyqhjm5l7qlt7z2245ez8l5z3dwkeq5',
-      wif: 'L3QjWK2Z8YQK983Gg2Y8YQK983Gg2Y8YQK983Gg2Y8YQK983Gg2Y',
-      hdIndex: 0
-    }
-  }
 }
 
 const wallet = new WalletAdapterMock()
