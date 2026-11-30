@@ -4,6 +4,8 @@
 
 ## Overview
 
+CI builds for this repository run on Jenkins at [ci.bchjs.cash](https://ci.bchjs.cash).
+
 This repository is part of the [PSF File Pinning Service](https://psffpp.com) network. It is the back-end component for uploading files to the PSFFPP network. The front-end user interface code base in the [explorer.psffpp.com code base](https://github.com/Permissionless-Software-Foundation/explorer.psffpp.com).
 
 A live version of the this back-end codebase is available at [file-stage.fullstack.cash](https://file-stage.fullstack.cash). A live version of the front-end user interface is available at [explorer.psffpp.com](https://explorer.psffpp.com).
@@ -65,6 +67,49 @@ npm start
 ### Configuration
 
 This app is intended to be started via a bash shell script. See the environment variables used to configure this app in the [config/env/common.js file](./config/env/common.js).
+
+#### Bootstrap peers (`BOOTSTRAP_SERVERS`)
+
+Peer discovery uses the `DEFAULT_BOOTSTRAP_PEERS` list hard-coded in
+[helia-coord](https://github.com/Permissionless-Software-Foundation/helia-coord).
+When those relays are unreachable, the node comes up with no peers and can not
+retrieve CIDs. Set `BOOTSTRAP_SERVERS` to a **comma-delimited list of multiaddrs**
+to replace that list for this deployment:
+
+```bash
+export BOOTSTRAP_SERVERS="/ip4/172.18.0.3/tcp/4101/p2p/12D3KooWDDrYph3KNxASGR5a4Bjw8thVTfK6MHiNCSz6GvygXwdR,/ip4/143.198.134.59/tcp/4101/p2p/12D3KooWHogx3RcyNiSuY6SzS8GxzTAqtDCYzy17yQ1StWaLvX9j"
+```
+
+- Unset or blank → helia-coord's defaults are used (backwards compatible).
+- Whitespace around entries is trimmed; blank entries are ignored.
+- A malformed entry throws at startup rather than failing later inside libp2p.
+- The active list is logged at startup as `Bootstrap peers:`.
+
+#### Announced addresses (`ANNOUNCE_MULTIADDRS`)
+
+`helia-coord` publishes a list of multiaddrs for each node, and peers use that list to dial it.
+The public address is auto-detected with `public-ip`, which only works when the host can see its
+own public address. A node behind a NAT, a firewall, or a proxy such as a wireguard tunnel can not
+— `libp2p` can not see through the proxy either — so such a node announces only `p2p-circuit`
+addresses and is unreachable by direct dial.
+
+Set `ANNOUNCE_MULTIADDRS` to a **comma-delimited list of multiaddrs** the operator knows are
+reachable:
+
+```bash
+export ANNOUNCE_MULTIADDRS="/ip4/192.236.235.173/tcp/4103/p2p/12D3KooWJEGkUM5wmYt83MsDPGQPEpqwcktCiksyH9GykjPmyGXh"
+```
+
+- Read directly by `helia-coord` (`>= 2.1.0`), so there is no config key for it in this repo. It
+  only needs to be present in the environment of the process/container.
+- Entries without a `/p2p/` component get this node's peer ID appended, so
+  `/ip4/192.236.235.173/tcp/4103` works as written.
+- Unset or blank → auto-detection only (unchanged behaviour).
+- A malformed entry throws at startup.
+- The value is echoed at startup as `Announce multiaddrs:`.
+
+Note that this affects the coordination announcement only. It does not change what `libp2p`
+advertises through identify.
 
 ## File Structure
 
