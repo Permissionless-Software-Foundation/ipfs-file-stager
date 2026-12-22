@@ -12,6 +12,10 @@ import adapters from '../mocks/adapters/index.js'
 import PSFFPPMock from '../mocks/psffpp-mock.js'
 // Unit under test (uut)
 import IpfsUseCase from '../../../src/use-cases/ipfs-use-cases.js'
+import {
+  recordPaymentFacilitator,
+  resetPaymentFacilitatorRegistry
+} from '../../../src/lib/x402/facilitator-attribution.js'
 
 // Fixtures for the BCH payment path (PS010 v2.0.0).
 const PAYOUT_ADDRESS = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
@@ -35,13 +39,17 @@ describe('#ipfs-use-case', () => {
 
   beforeEach(() => {
     sandbox = sinon.createSandbox()
+    adapters.localdb.X402Settlement._reset()
     uut = new IpfsUseCase({ adapters })
     uut.PSFFPP = PSFFPPMock.PSFFPPMock
     uut.requiredSatsBCH = PSFFPPMock.requiredSatsBCH
     uut.config.pinServiceUrl = 'https://pin.example.com'
   })
 
-  afterEach(() => sandbox.restore())
+  afterEach(() => {
+    sandbox.restore()
+    resetPaymentFacilitatorRegistry()
+  })
 
   describe('#constructor', () => {
     it('should throw an error if adapters are not passed in', () => {
@@ -593,6 +601,9 @@ describe('#ipfs-use-case', () => {
       sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
       sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(500)
+      // Keep retry backoff instantaneous in tests unless a test overrides it.
+      uut.sleep = async () => {}
+      sandbox.stub(uut, 'sleep').callsFake(async () => {})
     })
 
     afterEach(() => {
@@ -836,6 +847,207 @@ describe('#ipfs-use-case', () => {
       })
       assert.isTrue(result.success)
       assert.equal(result.x402.requiredUsdc, 0.01)
+    })
+
+    describe('settlement ledger + claim retry', () => {
+      const PAYMENT_TX = {
+        txid: BCH_FUNDING_TXID,
+        vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }]
+      }
+
+      function stubSuccessfulClaim () {
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([PAYMENT_TX])
+      }
+
+      it('should reject a replayed payment payload without double-counting', async () => {
+        stubSuccessfulClaim()
+        const nonce = '0x' + '9'.repeat(64)
+        const payment = makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+
+        const first = await uut.generatePinClaim({ cid: CID, filename: 'test.txt', x402Payment: payment })
+        assert.isTrue(first.success)
+        assert.equal(first.x402.reference, nonce)
+        assert.equal(uut.adapters.wallet.bchWallet.send.callCount, 1)
+
+        try {
+          await uut.generatePinClaim({ cid: CID, filename: 'test.txt', x402Payment: payment })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'already been used')
+        }
+
+        assert.equal(uut.adapters.wallet.bchWallet.send.callCount, 1)
+
+        const records = await uut.settlementLedger.listRecords()
+        assert.lengthOf(records, 1)
+        assert.equal(records[0].reference, nonce)
+        assert.equal(records[0].status, 'settled')
+        assert.isTrue(records[0].consumed)
+        assert.equal(records[0].paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(records[0].claimTxid, 'fake-claim-txid')
+      })
+
+      it('should record the facilitator that handled the payment', async () => {
+        stubSuccessfulClaim()
+        const nonce = '0x' + '7'.repeat(64)
+        recordPaymentFacilitator(nonce, 'cdp')
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+
+        assert.equal(result.x402.facilitator, 'cdp')
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.facilitator, 'cdp')
+        assert.equal(record.status, 'settled')
+      })
+
+      it('should retry the pin claim (not the broadcast) while the tx propagates', async () => {
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const claimStub = sandbox.stub(uut, 'createPinClaim')
+        claimStub.onCall(0).rejects(new Error('Payment TX not found on the blockchain.'))
+        claimStub.onCall(1).rejects(new Error('Payment TX not found on the blockchain.'))
+        claimStub.onCall(2).resolves({ paymentTxid: BCH_FUNDING_TXID, claimTxid: 'retried-claim-txid' })
+
+        const nonce = '0x' + '8'.repeat(64)
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+
+        assert.isTrue(result.success)
+        assert.equal(result.claimTxid, 'retried-claim-txid')
+        assert.isTrue(sendStub.calledOnce, 'broadcast must not be retried')
+        assert.equal(claimStub.callCount, 3)
+        assert.equal(uut.sleep.callCount, 2)
+        assert.equal(uut.sleep.firstCall.args[0], 5000)
+        assert.equal(uut.sleep.secondCall.args[0], 15000)
+
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'settled')
+        assert.equal(record.claimTxid, 'retried-claim-txid')
+        assert.equal(record.paymentTxid, BCH_FUNDING_TXID)
+      })
+
+      it('should surface a clear error and leave the payment unconsumed when all retries fail', async () => {
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const claimStub = sandbox.stub(uut, 'createPinClaim')
+          .rejects(new Error('Payment TX not found on the blockchain.'))
+        const nonce = '0x' + '6'.repeat(64)
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.include(err.message, 'Failed to create pin claim after 3 attempt(s)')
+          assert.equal(err.paymentTxid, BCH_FUNDING_TXID)
+          assert.equal(err.attempts, 3)
+        }
+
+        assert.isTrue(sendStub.calledOnce)
+        assert.equal(claimStub.callCount, 3)
+
+        const failed = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(failed.status, 'failed')
+        assert.isFalse(failed.consumed)
+        assert.isNull(failed.claimTxid)
+        assert.include(failed.lastError, 'Payment TX not found')
+
+        // After operator intervention the same payment reference can be retried.
+        claimStub.reset()
+        claimStub.resolves({ claimTxid: 'recovered-claim-txid' })
+
+        const retried = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+        assert.isTrue(retried.success)
+        assert.equal(retried.claimTxid, 'recovered-claim-txid')
+
+        const settled = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(settled.status, 'settled')
+        assert.isTrue(settled.consumed)
+        assert.equal(settled.attempts, 2)
+      })
+
+      it('should mark the ledger failed (not consumed) when the BCH broadcast fails', async () => {
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(null)
+        const nonce = '0x' + '5'.repeat(64)
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.include(err.message, 'Failed to broadcast the BCH payment')
+        }
+
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'failed')
+        assert.isFalse(record.consumed)
+      })
+
+      it('should honor X402_CLAIM_RETRY_* env overrides', () => {
+        const keys = [
+          'X402_CLAIM_RETRY_ATTEMPTS',
+          'X402_CLAIM_RETRY_BASE_DELAY_MS',
+          'X402_CLAIM_RETRY_MULTIPLIER',
+          'X402_CLAIM_RETRY_MAX_DELAY_MS',
+          'X402_CLAIM_RETRY_DELAYS_MS'
+        ]
+        const saved = {}
+        for (const key of keys) {
+          saved[key] = process.env[key]
+          delete process.env[key]
+        }
+
+        try {
+          // Defaults: 3 attempts, 5s then 15s (exponential x3, capped at 60s).
+          const defaults = uut._getClaimRetryConfig()
+          assert.equal(defaults.attempts, 3)
+          assert.equal(uut._claimRetryDelay(1, defaults), 5000)
+          assert.equal(uut._claimRetryDelay(2, defaults), 15000)
+          assert.equal(uut._claimRetryDelay(3, defaults), 45000)
+          assert.equal(uut._claimRetryDelay(4, defaults), 60000)
+
+          process.env.X402_CLAIM_RETRY_ATTEMPTS = '2'
+          process.env.X402_CLAIM_RETRY_BASE_DELAY_MS = '100'
+          process.env.X402_CLAIM_RETRY_MULTIPLIER = '2'
+          process.env.X402_CLAIM_RETRY_MAX_DELAY_MS = '150'
+          const envCfg = uut._getClaimRetryConfig()
+          assert.equal(envCfg.attempts, 2)
+          assert.equal(uut._claimRetryDelay(1, envCfg), 100)
+          assert.equal(uut._claimRetryDelay(2, envCfg), 150)
+
+          process.env.X402_CLAIM_RETRY_DELAYS_MS = '7, 9'
+          const explicit = uut._getClaimRetryConfig()
+          assert.deepEqual(explicit.delaysMs, [7, 9])
+          assert.equal(uut._claimRetryDelay(1, explicit), 7)
+          assert.equal(uut._claimRetryDelay(2, explicit), 9)
+          assert.equal(uut._claimRetryDelay(5, explicit), 9)
+        } finally {
+          for (const key of keys) {
+            if (saved[key] === undefined) {
+              delete process.env[key]
+            } else {
+              process.env[key] = saved[key]
+            }
+          }
+        }
+      })
     })
   })
 })
