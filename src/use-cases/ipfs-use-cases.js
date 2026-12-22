@@ -96,6 +96,7 @@ class IpfsUseCases {
     this.getBchCost = this.getBchCost.bind(this)
     this._getPinServiceQuote = this._getPinServiceQuote.bind(this)
     this._getPaymentTx = this._getPaymentTx.bind(this)
+    this._reusePaymentTxidIfOnChain = this._reusePaymentTxidIfOnChain.bind(this)
     this._satsPaidToAddress = this._satsPaidToAddress.bind(this)
     this._normalizeAddress = this._normalizeAddress.bind(this)
     this._fundBchPayment = this._fundBchPayment.bind(this)
@@ -751,8 +752,26 @@ class IpfsUseCases {
       let claim
 
       try {
-        // Fund the BCH payment from the stager wallet (broadcast once).
-        paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+        // Idempotent retry after a failed claim (e.g. an nginx 504 cut the
+        // response after the BCH funding tx was already broadcast): the ledger
+        // keeps the paymentTxid that the failed attempt broadcast, and
+        // reservePayment() above preserves it across failed -> verify. Reuse
+        // that txid instead of broadcasting a second funding tx, but ONLY if
+        // the tx is actually on chain. An unavailable/empty lookup (the
+        // broadcast never landed) falls through to fresh funding below.
+        const priorPaymentTxid = reservation.record?.paymentTxid || null
+        if (priorPaymentTxid) {
+          paymentTxid = await this._reusePaymentTxidIfOnChain({
+            paymentTxid: priorPaymentTxid,
+            reference: reservation.reference || paymentReference,
+            payoutAddress
+          })
+        }
+
+        if (!paymentTxid) {
+          // Fund the BCH payment from the stager wallet (broadcast once).
+          paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+        }
         timings.fund = this.nowFn() - phaseStart
         phaseStart = this.nowFn()
         phase = 'claim'
@@ -1387,6 +1406,64 @@ class IpfsUseCases {
       console.error('Error in ipfs-use-cases.js/getBchCost(): ', err)
       throw err
     }
+  }
+
+  // Reuse a previously broadcast BCH funding txid recorded on a failed
+  // settlement ledger record (retry after a failed claim) instead of funding
+  // again. Returns the txid when it is on chain, or null when it is not (the
+  // caller then funds fresh, matching the pre-retry-reuse behaviour).
+  //
+  // Never throws: any lookup failure is treated as "not on chain" so a flaky
+  // indexer can not wedge the retry path.
+  async _reusePaymentTxidIfOnChain (inObj = {}) {
+    const { paymentTxid, reference, payoutAddress } = inObj
+    if (!paymentTxid || typeof paymentTxid !== 'string') return null
+
+    const wallet = this.adapters.wallet.bchWallet
+
+    let txData
+    try {
+      // _getPaymentTx() throws when the tx is not found / the lookup fails.
+      txData = await this._getPaymentTx({ paymentTxid, wallet })
+    } catch (err) {
+      console.warn(
+        `[x402] stored paymentTxid=${paymentTxid} not found on chain — funding fresh ` +
+        `(${String(err?.message || err).replace(/\.$/, '')})`
+      )
+      return null
+    }
+
+    if (!txData) {
+      console.warn(`[x402] stored paymentTxid=${paymentTxid} not found on chain — funding fresh`)
+      return null
+    }
+
+    // Sanity check: the stored funding tx should pay the current payout
+    // address. createPinClaim() enforces this again and fails closed, so this
+    // is only a loud warning. We still reuse the on-chain tx rather than
+    // broadcast a second funding tx: the sats of this tx are already spent and
+    // double-funding is the bug this reuse path exists to prevent.
+    let satsPaid = 0
+    try {
+      satsPaid = this._satsPaidToAddress({ txData, address: payoutAddress })
+    } catch (err) {
+      console.warn(`[x402] could not check outputs of stored paymentTxid=${paymentTxid}: ${err.message || err}`)
+    }
+
+    if (satsPaid === 0) {
+      console.warn(
+        `[x402] stored paymentTxid=${paymentTxid} does not pay the current payout address ` +
+        `${payoutAddress}; reusing it anyway (claim path fails closed).`
+      )
+    } else {
+      console.log(`[x402] stored paymentTxid=${paymentTxid} pays ${satsPaid} sats to ${payoutAddress}.`)
+    }
+
+    console.log(
+      `[x402] reusing previously broadcast funding paymentTxid=${paymentTxid} ` +
+      `for payment reference ${reference} (retry after failed claim)`
+    )
+    return paymentTxid
   }
 
   // Fetch a transaction from the blockchain. Throws if it is not found, so that
