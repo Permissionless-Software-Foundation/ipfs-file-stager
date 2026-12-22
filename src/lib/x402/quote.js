@@ -29,6 +29,23 @@ export function maxUsdcAtomic (...amounts) {
   return max === null ? null : String(max)
 }
 
+// Compare USDC atomic amounts as integers and return the smallest.
+// Returns null when no usable amount is supplied.
+export function minUsdcAtomic (...amounts) {
+  let min = null
+  for (const amount of amounts) {
+    if (amount === null || amount === undefined || amount === '') continue
+    let value
+    try {
+      value = BigInt(String(amount))
+    } catch {
+      continue
+    }
+    if (min === null || value < min) min = value
+  }
+  return min === null ? null : String(min)
+}
+
 // Resolve the PS010 fee schedule helper, preferring an injected one (the
 // IpfsUseCases carries a client-side copy from psffpp).
 export function resolveRequiredSatsBCH (candidate) {
