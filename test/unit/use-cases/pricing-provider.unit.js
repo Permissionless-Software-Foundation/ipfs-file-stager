@@ -10,7 +10,7 @@ function makeConfig (overrides = {}) {
   return {
     pinServiceUrl: 'https://pin.example.com',
     x402: {
-      spotRateUrl: 'https://oracle.example.com/BCH-USD',
+      spotRateUrl: 'https://price-api.example.com/BCH-USD',
       spotBuffer: 1.1,
       minChargeUsdc: 0.01,
       pricingCacheTtlSeconds: 60,
@@ -138,7 +138,7 @@ describe('#PricingProvider', () => {
       }
     })
 
-    it('fails closed when the oracle is unreachable', async () => {
+    it('fails closed when the price API is unreachable', async () => {
       const axios = { get: sandbox.stub().rejects(new Error('timeout')) }
       const uut = new PricingProvider({ config: makeConfig(), axios })
       try {
@@ -149,7 +149,7 @@ describe('#PricingProvider', () => {
       }
     })
 
-    it('fails closed when the oracle returns an unusable body', async () => {
+    it('fails closed when the price API returns an unusable body', async () => {
       const axios = { get: sandbox.stub().resolves({ data: { nonsense: true } }) }
       const uut = new PricingProvider({ config: makeConfig(), axios })
       try {
@@ -162,7 +162,7 @@ describe('#PricingProvider', () => {
   })
 
   describe('#parseSpotRateUsdPerBch', () => {
-    it('accepts numbers, numeric strings, and common oracle shapes', () => {
+    it('accepts numbers, numeric strings, and common price-API shapes', () => {
       assert.equal(parseSpotRateUsdPerBch(500), 500)
       assert.equal(parseSpotRateUsdPerBch('500.5'), 500.5)
       assert.equal(parseSpotRateUsdPerBch({ data: { amount: '512.34' } }), 512.34)

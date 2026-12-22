@@ -13,6 +13,9 @@
   spec's axios-402-handler reference client, adapted to x402/USDC-Base and the
   stager's POST /ipfs/generatePinClaim route).
 
+  Dev/test deploys use the existing credentials provided via env; rotate all
+  keys before production and never commit key values to the repo.
+
   ── Environment (NO key values are committed to this repo) ──────────────────
 
     # Base URL of the deployed stager (no trailing slash)

@@ -141,8 +141,8 @@ export function extractSizeInMbFromContext (context) {
 
 // Build a DynamicPrice function (HTTPRequestContext => AssetAmount).
 // price = council satsPerMb x ceil(bytes/1MB), floored at the min-charge
-// constant, converted to USDC at the spot oracle rate with the configured
-// buffer. Returns an explicit AssetAmount so the USDC amount is exact.
+// constant, converted to USDC at the spot rate (price-API conversion) with
+// the configured buffer. Returns an explicit AssetAmount so the USDC amount is exact.
 export function buildDynamicPrice (opts = {}) {
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
   const network = opts.network || config.x402?.network

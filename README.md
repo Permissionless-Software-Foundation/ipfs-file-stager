@@ -31,8 +31,8 @@ Set `X402_ENABLED=true` to protect `POST /ipfs/generatePinClaim` with the
 [@x402](https://github.com/coinbase/x402) v2 payment middleware and publish the
 `/.well-known/x402` discovery manifest. Pricing is **dynamic** (never a flat
 constant): council `satsPerMb` from the pin-service × `ceil(bytes/1MB)`, floored
-at the min-charge constant, converted to USDC at a BCH/USD spot-rate oracle
-with a buffer. After the facilitator verifies (and settles) the x402 payment,
+at the min-charge constant, converted to USDC at the BCH/USD spot rate
+(price-API conversion) with a buffer. After the facilitator verifies (and settles) the x402 payment,
 the amount is validated against the size-based quote and the stager funds the
 BCH pin claim itself through `psffpp.createPinClaimBCH()`.
 
@@ -40,7 +40,9 @@ Environment variables (documented in `example-run-dev.sh`):
 
 - `X402_ENABLED` / `X402_BAZAAR_ENABLED` / `X402_NETWORK`
 - `X402_USDC_PAYTO_ADDRESS` (dedicated USDC collection address)
-- `X402_SPOT_RATE_URL`, `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
+- `X402_SPOT_RATE_URL` (BCH/USD price-API conversion source; defaults to
+  `https://bch.fullstack.cash/v6/price/bchusd`, repointable to any endpoint
+  returning a parseable JSON rate), `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
 - `PRIMARY_FACILITATOR`, `ACTIVE_FACILITATORS` (cdp / dexter / payai)
 - `FACILITATOR_KEY_ID`, `FACILITATOR_SECRET_KEY` (Coinbase CDP JWT auth only)
 - Facilitator hardening: `X402_VERIFY_TIMEOUT_MS` (10s), `X402_SETTLE_TIMEOUT_MS`
@@ -74,6 +76,9 @@ Environment variables (documented in `example-run-dev.sh`):
   export X402_NETWORK=eip155:8453                # optional (eip155:84532 for Base Sepolia)
   export X402_DEMO_CID=bafy... X402_DEMO_FILENAME=test.txt   # staged file for the demo
   ```
+
+  Dev/test deploys use the existing credentials provided via env; rotate all
+  keys before production and never commit key values to the repo.
 
 - [scripts/canary-x402-pin.mjs](./scripts/canary-x402-pin.mjs) — e2e canary for
   a **deployed** stager (`npm run canary:x402`). Same flow, plus assertions
