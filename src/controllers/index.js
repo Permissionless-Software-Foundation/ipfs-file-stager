@@ -18,7 +18,14 @@ class Controllers {
   constructor (localConfig = {}) {
     // Encapsulate dependencies
     this.adapters = new Adapters()
-    this.useCases = new UseCases({ adapters: this.adapters })
+    // Optional shared PricingProvider (constructed in bin/server.js) so the
+    // x402 402 quote middleware and the generatePinClaim handler read the same
+    // cached spot/sats rate. Falls back to a local instance when omitted.
+    this.useCases = new UseCases({
+      adapters: this.adapters,
+      pricingProvider: localConfig.pricingProvider,
+      quoteStore: localConfig.quoteStore
+    })
     this.timerControllers = new TimerControllers({ adapters: this.adapters, useCases: this.useCases })
     this.config = config
 

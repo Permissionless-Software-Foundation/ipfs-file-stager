@@ -10,6 +10,9 @@ import {
 } from '../../../src/config/x402.js'
 import { PricingProvider } from '../../../src/use-cases/pricing-provider.js'
 import IpfsUseCases from '../../../src/use-cases/ipfs-use-cases.js'
+import { createQuoteStore } from '../../../src/lib/x402/quote-store.js'
+import { createCidSizeResolver } from '../../../src/lib/x402/cid-size-resolver.js'
+import { createX402CidSizeGuardMiddleware } from '../../../src/middleware/x402-cid-size-guard.js'
 import adapters from '../mocks/adapters/index.js'
 import PSFFPPMock from '../mocks/psffpp-mock.js'
 
@@ -328,6 +331,144 @@ describe('#x402 402 quote prices from the CID real size', () => {
     assert.isTrue(result.success, 'the 402 quote must not be rejected as underpaying')
     assert.equal(result.x402.amountAtomic, quote.amount)
     assert.equal(result.x402.requiredUsdc, Number(quote.amount) / 1e6)
+  })
+
+  it('records the amount actually returned in the 402 quote for the CID', async () => {
+    const pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
+    const expected = await pricingProvider.priceRequestBytes(BIG_FILE_BYTES)
+    const quoteStore = createQuoteStore()
+    const priceFn = buildDynamicPrice({
+      pricingProvider,
+      network: 'eip155:8453',
+      stat: sandbox.stub().resolves({ cid: CID, fileSize: BIG_FILE_BYTES }),
+      quoteStore,
+      warn: () => {}
+    })
+
+    const quote = await priceFn(makeContext({ cid: CID, filename: 'big.bin' }))
+
+    assert.equal(quote.amount, expected.usdcAtomic)
+    const recorded = quoteStore.lookup(CID)
+    assert.isObject(recorded)
+    assert.equal(recorded.amountAtomic, quote.amount, 'store must record the returned quote amount')
+    assert.isNull(quoteStore.lookup('bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64cf'),
+      'must not record a quote for a different CID')
+  })
+
+  it('shared PricingProvider: 402 quote and handler read the same cached spot rate', async () => {
+    adapters.localdb.X402Settlement._reset()
+    let spotCalls = 0
+    const axios = {
+      get: async () => {
+        spotCalls++
+        // Every uncached fetch returns a different spot rate (simulates a tick).
+        return { data: { usd: 500 + (spotCalls - 1) } }
+      }
+    }
+    const sharedProvider = new PricingProvider({
+      config: makePricingConfig(),
+      axios,
+      getQuote: async () => ({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+    })
+    const quoteStore = createQuoteStore()
+
+    const priceFn = buildDynamicPrice({
+      pricingProvider: sharedProvider,
+      network: 'eip155:8453',
+      stat: sandbox.stub().resolves({ cid: CID, fileSize: 1000000 }),
+      quoteStore,
+      warn: () => {}
+    })
+    const quote = await priceFn(makeContext({ cid: CID, filename: 'one.bin' }))
+    assert.equal(quote.amount, '11000')
+
+    const uut = new IpfsUseCases({ adapters, pricingProvider: sharedProvider, quoteStore })
+    uut.PSFFPP = PSFFPPMock.PSFFPPMock
+    uut.requiredSatsBCH = PSFFPPMock.requiredSatsBCH
+    const origPinServiceUrl = uut.config.pinServiceUrl
+    uut.config.pinServiceUrl = 'https://pin.example.com'
+    try {
+      sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
+      sandbox.stub(uut, '_getPinServiceQuote').resolves({
+        address: PAYOUT_ADDRESS,
+        satsPerMb: 2000
+      })
+      sandbox.stub(uut, '_getPinRecord').resolves(null)
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves('aa'.repeat(32))
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([
+        { txid: 'aa'.repeat(32), vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }] }
+      ])
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'one.bin',
+        x402Payment: {
+          x402Version: 2,
+          scheme: 'exact',
+          network: 'eip155:8453',
+          amountAtomic: quote.amount,
+          from: PAYER,
+          to: GOOD,
+          nonce: '0x' + '1'.repeat(64)
+        }
+      })
+
+      assert.isTrue(result.success)
+      assert.equal(result.x402.requiredUsdc, 0.011)
+      assert.equal(spotCalls, 1, 'the spot rate must be fetched once and shared via the cache')
+    } finally {
+      uut.config.pinServiceUrl = origPinServiceUrl
+    }
+  })
+
+  it('size resolver uses the size recorded at upload for a big CID (no stat, no 409, metered quote)', async () => {
+    const pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
+    const expected = await pricingProvider.priceRequestBytes(BIG_FILE_BYTES)
+    const ipfsUseCases = new IpfsUseCases({ adapters })
+    ipfsUseCases.PSFFPP = PSFFPPMock.PSFFPPMock
+    ipfsUseCases.requiredSatsBCH = PSFFPPMock.requiredSatsBCH
+
+    sandbox.stub(ipfsUseCases.fs, 'createReadStream').returns('content')
+    sandbox.stub(adapters.ipfs.ipfs.fs, 'addFile').resolves(CID)
+    await ipfsUseCases.upload({
+      file: { originalFilename: 'big.bin', size: BIG_FILE_BYTES, filepath: 'big.bin' }
+    })
+
+    // The staged block is gone hours later: IPFS stat() hangs/fails.
+    const fsStat = sandbox.stub(adapters.ipfs.ipfs.fs, 'stat').rejects(new Error('block unreachable'))
+
+    const resolver = createCidSizeResolver({ getUseCases: () => ({ ipfs: ipfsUseCases }) })
+    assert.equal(await resolver.resolveSizeBytes(CID), BIG_FILE_BYTES)
+
+    // The pre-payment size guard lets the request through (no 409).
+    const guard = createX402CidSizeGuardMiddleware({
+      config: { apiPrefix: '/ipfs' },
+      resolveSizeBytes: resolver.resolveSizeBytes,
+      warn: () => {}
+    })
+    const ctx = {
+      method: 'POST',
+      path: '/ipfs/generatePinClaim',
+      request: { body: { cid: CID, filename: 'big.bin' } }
+    }
+    let nextCalled = false
+    await guard(ctx, async () => { nextCalled = true })
+    assert.isTrue(nextCalled, 'recorded upload size must not produce a 409')
+    assert.isUndefined(ctx.status)
+
+    // The 402 quote stays metered for the 10 MB CID.
+    const priceFn = buildDynamicPrice({
+      pricingProvider,
+      network: 'eip155:8453',
+      getUseCases: () => ({ ipfs: ipfsUseCases }),
+      quoteStore: createQuoteStore(),
+      warn: () => {}
+    })
+    const quote = await priceFn(makeContext({ cid: CID, filename: 'big.bin' }))
+
+    assert.equal(quote.amount, expected.usdcAtomic)
+    assert.notEqual(quote.amount, '10000', 'must quote the metered price, not the floor')
+    assert.isFalse(fsStat.called, 'IPFS stat() must not be called for an uploaded CID')
   })
 
   it('parity: manifest/well-known pricing is unaffected (no cid, static dynamic flag)', async () => {
