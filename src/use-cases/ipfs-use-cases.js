@@ -18,10 +18,13 @@ import PSFFPP from 'psffpp'
 // import wlogger from '../adapters/wlogger.js'
 import config from '../../config/index.js'
 import { PricingProvider } from './pricing-provider.js'
+import { SettlementLedger } from './settlement-ledger.js'
 import {
   validatePaymentCoversQuote,
   paymentRequiredError
 } from '../lib/x402/payment-header.js'
+import { getPaymentReference } from '../lib/x402/payment-reference.js'
+import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
@@ -58,6 +61,9 @@ class IpfsUseCases {
     this._satsPaidToAddress = this._satsPaidToAddress.bind(this)
     this._normalizeAddress = this._normalizeAddress.bind(this)
     this._fundBchPayment = this._fundBchPayment.bind(this)
+    this._getClaimRetryConfig = this._getClaimRetryConfig.bind(this)
+    this._claimRetryDelay = this._claimRetryDelay.bind(this)
+    this._createPinClaimWithRetry = this._createPinClaimWithRetry.bind(this)
 
     // Council pricing (sats/MB from the pin-service -> USDC at spot). Uses the
     // same pin-service quote path as getBchCost(), so there is one source of
@@ -66,6 +72,14 @@ class IpfsUseCases {
       config: this.config,
       getQuote: () => this._getPinServiceQuote()
     })
+
+    // Persisted x402 settlement ledger (replay protection + audit trail).
+    this.settlementLedger = localConfig.settlementLedger || new SettlementLedger({
+      adapters: this.adapters,
+      config: this.config
+    })
+    // Injectable for tests; real retries use wall-clock delays.
+    this.sleep = localConfig.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)))
 
     // State
     this.cids = []
@@ -358,11 +372,64 @@ class IpfsUseCases {
         `(${satsRequired} sats / ${sizeQuote.satsPerMb} sats per MB)`
       )
 
-      // Fund the BCH payment from the stager wallet.
-      const paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+      // Replay protection: check + reserve the payment reference in the
+      // persisted settlement ledger before spending any BCH. A repeated
+      // payment payload is rejected, not double-counted.
+      const paymentReference = getPaymentReference(x402Payment)
+      const facilitatorUsed = getPaymentFacilitator(paymentReference)
 
-      // Proceed through master's existing createPinClaimBCH path.
-      const claim = await this.createPinClaim({ cid, filename, paymentTxid })
+      const reservation = await this.settlementLedger.reservePayment({
+        reference: paymentReference,
+        payment: x402Payment,
+        facilitator: facilitatorUsed,
+        cid,
+        filename
+      })
+
+      if (!reservation.ok) {
+        console.error(`[x402] replay rejected for payment reference ${paymentReference}`)
+        throw paymentRequiredError(
+          `x402 payment rejected: ${reservation.reason || 'payment reference has already been used'}`
+        )
+      }
+
+      let paymentTxid
+      let claim
+
+      try {
+        // Fund the BCH payment from the stager wallet (broadcast once).
+        paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+
+        // Proceed through master's existing createPinClaimBCH path, retrying the
+        // claim (not the broadcast) while the freshly broadcast BCH tx
+        // propagates to the indexer.
+        claim = await this._createPinClaimWithRetry({ cid, filename, paymentTxid })
+
+        // Mark the payment consumed and link USDC-in -> BCH-out.
+        await this.settlementLedger.markSettled({
+          reference: reservation.reference || paymentReference,
+          payment: x402Payment,
+          facilitator: facilitatorUsed,
+          paymentTxid,
+          claimTxid: claim.claimTxid
+        })
+      } catch (err) {
+        // Leave the payment unconsumed (status failed) so the same payment
+        // reference can be retried after operator intervention.
+        try {
+          await this.settlementLedger.markFailed({
+            reference: reservation.reference || paymentReference,
+            payment: x402Payment,
+            facilitator: facilitatorUsed,
+            error: err,
+            paymentTxid: paymentTxid || null
+          })
+        } catch (ledgerErr) {
+          console.error('[x402] failed to mark ledger record as failed: ', ledgerErr.message || ledgerErr)
+        }
+
+        throw err
+      }
 
       return {
         success: true,
@@ -373,6 +440,8 @@ class IpfsUseCases {
           scheme: x402Payment.scheme,
           network: x402Payment.network,
           nonce: x402Payment.nonce,
+          reference: paymentReference,
+          facilitator: facilitatorUsed,
           amountAtomic: paymentCheck.paidAtomic,
           amountUsdc: paymentCheck.paidUsdc,
           requiredUsdc: paymentCheck.requiredUsdc
@@ -403,6 +472,92 @@ class IpfsUseCases {
     }
 
     return paymentTxid
+  }
+
+  // Retry configuration for the broadcast -> claim handoff. Env overrides:
+  //   X402_CLAIM_RETRY_ATTEMPTS     (default 3)
+  //   X402_CLAIM_RETRY_BASE_DELAY_MS (default 5000)
+  //   X402_CLAIM_RETRY_MULTIPLIER    (default 3 -> 5s then 15s; 45s for a 4th attempt)
+  //   X402_CLAIM_RETRY_MAX_DELAY_MS  (default 60000)
+  //   X402_CLAIM_RETRY_DELAYS_MS     (optional explicit CSV, e.g. '5000,15000,45000')
+  _getClaimRetryConfig () {
+    const x = this.config?.x402 || {}
+    const parseNum = (value) => {
+      if (value === undefined || value === null || value === '') return undefined
+      const parsed = Number(value)
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+    }
+
+    const attemptsRaw = parseNum(process.env.X402_CLAIM_RETRY_ATTEMPTS) ??
+      parseNum(x.claimRetryAttempts) ?? 3
+    const attempts = Math.max(1, Math.floor(attemptsRaw))
+    const baseDelayMs = parseNum(process.env.X402_CLAIM_RETRY_BASE_DELAY_MS) ??
+      parseNum(x.claimRetryBaseDelayMs) ?? 5000
+    const multiplier = parseNum(process.env.X402_CLAIM_RETRY_MULTIPLIER) ??
+      parseNum(x.claimRetryMultiplier) ?? 3
+    const maxDelayMs = parseNum(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS) ??
+      parseNum(x.claimRetryMaxDelayMs) ?? 60000
+
+    let delaysMs = null
+    const rawDelays = (process.env.X402_CLAIM_RETRY_DELAYS_MS || '').trim()
+    if (rawDelays) {
+      const parsed = rawDelays
+        .split(',')
+        .map(part => parseNum(part.trim()))
+        .filter(val => val !== undefined)
+      if (parsed.length > 0) delaysMs = parsed
+    }
+
+    return { attempts, baseDelayMs, multiplier, maxDelayMs, delaysMs }
+  }
+
+  // Delay before the next attempt (attempt is the 1-based attempt that just
+  // failed). Exponential backoff capped at maxDelayMs, or explicit CSV delays.
+  _claimRetryDelay (attempt, cfg) {
+    if (cfg.delaysMs && cfg.delaysMs.length > 0) {
+      const idx = Math.min(attempt - 1, cfg.delaysMs.length - 1)
+      return Math.floor(cfg.delaysMs[idx])
+    }
+
+    const raw = cfg.baseDelayMs * Math.pow(cfg.multiplier, attempt - 1)
+    return Math.floor(Math.min(raw, cfg.maxDelayMs))
+  }
+
+  // Retry createPinClaim while the freshly broadcast BCH funding tx propagates
+  // to the indexer. Retries the claim only; the broadcast is never repeated.
+  async _createPinClaimWithRetry (inObj = {}) {
+    const { cid, filename, paymentTxid } = inObj
+    const cfg = this._getClaimRetryConfig()
+    let lastError
+
+    for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
+      try {
+        const claim = await this.createPinClaim({ cid, filename, paymentTxid })
+        if (attempt > 1) {
+          console.log(`[x402] pin claim succeeded on attempt ${attempt}/${cfg.attempts} for paymentTxid ${paymentTxid}`)
+        }
+        return claim
+      } catch (err) {
+        lastError = err
+        if (attempt >= cfg.attempts) break
+
+        const delayMs = this._claimRetryDelay(attempt, cfg)
+        console.warn(
+          `[x402] pin claim attempt ${attempt}/${cfg.attempts} failed for paymentTxid ${paymentTxid}: ` +
+          `${String(err.message || err).replace(/\.$/, '')}. Retrying in ${delayMs}ms.`
+        )
+        await this.sleep(delayMs)
+      }
+    }
+
+    const err = new Error(
+      `Failed to create pin claim after ${cfg.attempts} attempt(s) for paymentTxid ${paymentTxid}: ` +
+      `${String(lastError?.message || lastError).replace(/\.$/, '')}`
+    )
+    err.paymentTxid = paymentTxid
+    err.attempts = cfg.attempts
+    err.cause = lastError
+    throw err
   }
 
   // Get the cost to pin a file, in satoshis (PS010 v2.0.0 §6, steps 1-3).

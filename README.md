@@ -43,6 +43,20 @@ Environment variables (documented in `example-run-dev.sh`):
 - `X402_SPOT_RATE_URL`, `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
 - `PRIMARY_FACILITATOR`, `ACTIVE_FACILITATORS` (cdp / dexter / payai)
 - `FACILITATOR_KEY_ID`, `FACILITATOR_SECRET_KEY` (Coinbase CDP JWT auth only)
+- Facilitator hardening: `X402_VERIFY_TIMEOUT_MS` (10s), `X402_SETTLE_TIMEOUT_MS`
+  (20s), `X402_SUPPORTED_TIMEOUT_MS`, `X402_FACILITATOR_COOLDOWN_BASE_MS` (30s),
+  `X402_FACILITATOR_COOLDOWN_MAX_MS` (10 min), `X402_SUPPORTED_CACHE_TTL_MS`.
+  Failing facilitators get an exponential cooldown and are skipped until it
+  expires; explicit invalid-payment verdicts never fail over to another
+  facilitator.
+- Settlement ledger / replay protection: `X402_LEDGER_RETENTION_DAYS` (90) and
+  `X402_LEDGER_PRUNE_INTERVAL_MS`. Each payment reference (nonce) is persisted
+  in MongoDB (`x402settlements`, unique index) and linked to the BCH funding
+  txid and claim txid after a successful claim.
+- Broadcast -> claim retry: `X402_CLAIM_RETRY_ATTEMPTS` (3),
+  `X402_CLAIM_RETRY_BASE_DELAY_MS` (5000), `X402_CLAIM_RETRY_MULTIPLIER` (3),
+  `X402_CLAIM_RETRY_MAX_DELAY_MS`, or explicit `X402_CLAIM_RETRY_DELAYS_MS`
+  CSV. Only the claim is retried; the broadcast is never repeated.
 
 ## Requirements
 

@@ -37,5 +37,26 @@ export PORT=5040
 # NEVER commit real key values.
 #export FACILITATOR_KEY_ID=YOUR_CDP_KEY_ID_HERE
 #export FACILITATOR_SECRET_KEY=YOUR_CDP_SECRET_KEY_HERE
+# Facilitator hardening: hard per-call timeouts, /supported capability cache,
+# and exponential cooldown for a failing facilitator (base x 2^n, capped).
+#export X402_VERIFY_TIMEOUT_MS=10000
+#export X402_SETTLE_TIMEOUT_MS=20000
+#export X402_SUPPORTED_TIMEOUT_MS=10000
+#export X402_FACILITATOR_COOLDOWN_BASE_MS=30000
+#export X402_FACILITATOR_COOLDOWN_MAX_MS=600000
+#export X402_SUPPORTED_CACHE_TTL_MS=300000
+# Persisted x402 settlement ledger (MongoDB collection x402settlements):
+# replay protection on the payment nonce/reference + USDC-in/BCH-out audit trail.
+# Records older than this many days are lazily pruned at startup.
+#export X402_LEDGER_RETENTION_DAYS=90
+#export X402_LEDGER_PRUNE_INTERVAL_MS=86400000
+# Retry the pin claim (never the broadcast) while the freshly broadcast BCH
+# funding tx propagates. Defaults: 3 attempts with 5s then 15s backoff.
+#export X402_CLAIM_RETRY_ATTEMPTS=3
+#export X402_CLAIM_RETRY_BASE_DELAY_MS=5000
+#export X402_CLAIM_RETRY_MULTIPLIER=3
+#export X402_CLAIM_RETRY_MAX_DELAY_MS=60000
+# Optional explicit backoff CSV (overrides base/multiplier), e.g. 5000,15000,45000
+#export X402_CLAIM_RETRY_DELAYS_MS=
 
 npm start

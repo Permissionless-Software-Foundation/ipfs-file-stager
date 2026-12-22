@@ -154,7 +154,39 @@ const x402Defaults = {
   minChargeUsdc: parsePositiveNumber(process.env.X402_MIN_CHARGE_USDC, 0.01),
   // Cache TTLs (seconds) for the council sats/MB rate and the spot rate.
   pricingCacheTtlSeconds: parsePositiveNumber(process.env.X402_PRICING_CACHE_TTL, 60),
-  spotCacheTtlSeconds: parsePositiveNumber(process.env.X402_SPOT_CACHE_TTL, 60)
+  spotCacheTtlSeconds: parsePositiveNumber(process.env.X402_SPOT_CACHE_TTL, 60),
+
+  // Facilitator hardening (see src/lib/x402/facilitator-hardening.js).
+  // Hard per-call timeouts in milliseconds.
+  verifyTimeoutMs: parsePositiveNumber(process.env.X402_VERIFY_TIMEOUT_MS, 10000),
+  settleTimeoutMs: parsePositiveNumber(process.env.X402_SETTLE_TIMEOUT_MS, 20000),
+  supportedTimeoutMs: parsePositiveNumber(process.env.X402_SUPPORTED_TIMEOUT_MS, 10000),
+  // Exponential cooldown for a failing facilitator: base x 2^n, capped.
+  facilitatorCooldownBaseMs: parsePositiveNumber(
+    process.env.X402_FACILITATOR_COOLDOWN_BASE_MS,
+    30000
+  ),
+  facilitatorCooldownMaxMs: parsePositiveNumber(
+    process.env.X402_FACILITATOR_COOLDOWN_MAX_MS,
+    600000
+  ),
+  // Cache TTL (milliseconds) for facilitator /supported capability lists.
+  supportedCacheTtlMs: parsePositiveNumber(process.env.X402_SUPPORTED_CACHE_TTL_MS, 300000),
+  // Short negative cache after a failed /supported call (milliseconds).
+  supportedFailureCacheTtlMs: parsePositiveNumber(
+    process.env.X402_SUPPORTED_FAILURE_CACHE_TTL_MS,
+    30000
+  ),
+
+  // Persisted x402 settlement ledger retention (days).
+  ledgerRetentionDays: parsePositiveNumber(process.env.X402_LEDGER_RETENTION_DAYS, 90),
+
+  // Bounded retry of the pin-claim call after the BCH funding broadcast.
+  // Defaults: 3 attempts with 5s / 15s backoff between attempts.
+  claimRetryAttempts: parsePositiveNumber(process.env.X402_CLAIM_RETRY_ATTEMPTS, 3),
+  claimRetryBaseDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_BASE_DELAY_MS, 5000),
+  claimRetryMultiplier: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MULTIPLIER, 3),
+  claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000)
 }
 // END x402 CONFIGURATION
 
