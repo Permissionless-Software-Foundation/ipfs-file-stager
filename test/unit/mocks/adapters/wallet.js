@@ -32,6 +32,9 @@ class MockBchWallet {
                     tokenTicker: 'TROUT'
                 }];
         };
+        this.send = async () => {
+            return 'fake-bch-payment-txid';
+        };
         this.optimize = async () => { };
 
         this.ar = {

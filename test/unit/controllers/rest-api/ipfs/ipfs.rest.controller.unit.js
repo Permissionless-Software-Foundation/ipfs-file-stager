@@ -411,4 +411,76 @@ describe('#IPFS REST API', () => {
       assert.property(ctx.body, 'success')
     })
   })
+
+  describe('#generatePinClaim', () => {
+    function encodePayment (payloadObj) {
+      return Buffer.from(JSON.stringify(payloadObj)).toString('base64')
+    }
+
+    it('should return 200 status on success and pass the x402 payment to the use case', async () => {
+      const paymentHeader = encodePayment({
+        x402Version: 2,
+        scheme: 'exact',
+        network: 'eip155:8453',
+        payload: { authorization: { from: '0x' + 'c'.repeat(40), value: '11000' } }
+      })
+      ctx.get = (name) => (name.toLowerCase() === 'payment-signature' ? paymentHeader : undefined)
+      ctx.request.body = { cid: 'bafy', filename: 'f.txt', sizeInMb: 1 }
+
+      const stub = sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').resolves({
+        success: true,
+        paymentTxid: 'bch-txid',
+        claimTxid: 'claim-txid'
+      })
+
+      await uut.generatePinClaim(ctx)
+
+      assert.propertyVal(ctx.body, 'success', true)
+      assert.isTrue(stub.calledOnce)
+      const args = stub.firstCall.args[0]
+      assert.equal(args.cid, 'bafy')
+      assert.equal(args.filename, 'f.txt')
+      assert.equal(args.sizeInMb, 1)
+      assert.equal(args.x402Payment.amountAtomic, '11000')
+    })
+
+    it('should accept the fileSizeInMegabytes alias for the size hint', async () => {
+      ctx.request.body = { cid: 'bafy', filename: 'f.txt', fileSizeInMegabytes: 2 }
+      const stub = sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').resolves({ success: true })
+
+      await uut.generatePinClaim(ctx)
+
+      assert.equal(stub.firstCall.args[0].sizeInMb, 2)
+    })
+
+    it('should return 422 status on biz logic error', async () => {
+      try {
+        sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').rejects(new Error('x402 claim failed'))
+        ctx.request.body = { cid: 'bafy', filename: 'f.txt', sizeInMb: 1 }
+
+        await uut.generatePinClaim(ctx)
+
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'x402 claim failed')
+      }
+    })
+
+    it('should propagate a 402 when the payment is rejected', async () => {
+      try {
+        const err402 = new Error('underpaid')
+        err402.status = 402
+        sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').rejects(err402)
+        ctx.request.body = { cid: 'bafy', filename: 'f.txt', sizeInMb: 1 }
+
+        await uut.generatePinClaim(ctx)
+
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'underpaid')
+      }
+    })
+  })
 })
