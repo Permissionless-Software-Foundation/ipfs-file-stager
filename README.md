@@ -58,6 +58,35 @@ Environment variables (documented in `example-run-dev.sh`):
   `X402_CLAIM_RETRY_MAX_DELAY_MS`, or explicit `X402_CLAIM_RETRY_DELAYS_MS`
   CSV. Only the claim is retried; the broadcast is never repeated.
 
+#### x402 payments (client example + canary)
+
+- [examples/x402-pin-client.mjs](./examples/x402-pin-client.mjs) — the reference
+  x402 client (fetch wrapper, the agent template): GET `/.well-known/x402`, POST
+  `/ipfs/generatePinClaim` unpaid -> read the 402 PaymentRequired payload (v2
+  `PAYMENT-REQUIRED` header) -> sign the USDC EIP-3009 authorization -> retry
+  with `PAYMENT-SIGNATURE` -> print the settlement + claim receipt
+  (`paymentTxid`, `claimTxid`). Config via env only:
+
+  ```bash
+  export STAGER_URL=https://file-stage.fullstack.cash   # deployed stager
+  export EVM_PRIVATE_KEY=0x...        # paying wallet key (X402_WALLET_KEY alias); env only, never commit
+  export BASE_RPC_URL=https://mainnet.base.org   # optional (Permit2/EIP-2612 only)
+  export X402_NETWORK=eip155:8453                # optional (eip155:84532 for Base Sepolia)
+  export X402_DEMO_CID=bafy... X402_DEMO_FILENAME=test.txt   # staged file for the demo
+  ```
+
+- [scripts/canary-x402-pin.mjs](./scripts/canary-x402-pin.mjs) — e2e canary for
+  a **deployed** stager (`npm run canary:x402`). Same flow, plus assertions
+  (manifest parses, 402 accept has amount > 0 / payTo / EIP-712 domain, retry
+  returns 200 with `PAYMENT-RESPONSE`), a receipts block for #team, and exit
+  code 0/1. It uploads its own tiny test file unless `CANARY_CID` +
+  `CANARY_FILENAME` are set. ⚠ It spends real USDC + sats; use Base Sepolia
+  (`X402_NETWORK=eip155:84532`) against a test deployment.
+
+The client needs no extra deps: the payment payload is built with the
+`@x402/core` + `@x402/evm` client scheme libs already in `package.json` (viem,
+used as the EVM signer, is resolved from `@x402/evm`'s own dependency tree).
+
 ## Requirements
 
 - node **^20.16.0**
