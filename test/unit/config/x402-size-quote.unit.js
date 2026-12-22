@@ -108,6 +108,39 @@ describe('#x402 402 quote prices from the CID real size', () => {
     assert.notEqual(quote.amount, '10000', 'must not quote the floor for a real 10 MB file')
   })
 
+  it('prices a big CID through the real useCases.stat() (CID object reaches fs.stat)', async () => {
+    // Regression: the middleware's stat-by-CID path called
+    // IpfsUseCases.stat() with a string CID, and @helia/unixfs stat() threw
+    // "Cannot read properties of undefined (reading 'code')" for multi-block
+    // files. Verify the middleware path now hands fs.stat() a CID object.
+    const pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
+    const expected = await pricingProvider.priceRequestBytes(BIG_FILE_BYTES)
+
+    const ipfsUseCases = new IpfsUseCases({ adapters })
+    ipfsUseCases.PSFFPP = PSFFPPMock.PSFFPPMock
+    ipfsUseCases.requiredSatsBCH = PSFFPPMock.requiredSatsBCH
+    const fsStat = sandbox.stub(adapters.ipfs.ipfs.fs, 'stat').resolves({
+      cid: CID,
+      fileSize: BIG_FILE_BYTES
+    })
+
+    const priceFn = buildDynamicPrice({
+      pricingProvider,
+      network: 'eip155:8453',
+      getUseCases: () => ({ ipfs: ipfsUseCases }),
+      warn: () => {}
+    })
+
+    const quote = await priceFn(makeContext({ cid: CID, filename: 'big.bin' }))
+
+    assert.isTrue(fsStat.calledOnce)
+    const passed = fsStat.firstCall.args[0]
+    assert.isNotString(passed, 'fs.stat() must receive a CID object, not a string')
+    assert.property(passed, 'multihash')
+    assert.equal(passed.toString(), CID)
+    assert.equal(quote.amount, expected.usdcAtomic)
+  })
+
   it('uses the getUseCases() accessor lazily to reach ipfs.stat()', async () => {
     const pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
     const expected = await pricingProvider.priceRequestBytes(BIG_FILE_BYTES)

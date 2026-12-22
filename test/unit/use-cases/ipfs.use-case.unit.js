@@ -6,6 +6,7 @@ Unit tests for the use-cases/ipfs-use-case.js  business logic library.
 // Public npm libraries
 import { assert } from 'chai'
 import sinon from 'sinon'
+import { CID as Cid } from 'multiformats/cid'
 
 // Local support libraries
 import adapters from '../mocks/adapters/index.js'
@@ -126,6 +127,43 @@ describe('#ipfs-use-case', () => {
       assert.property(result, 'cid')
     })
 
+    // Regression: @helia/unixfs stat() inspects multi-block unixfs 'file'
+    // DAGs (files > ~1 chunk) via inspectDag(cid, blockstore) ->
+    // blockstore.has(cid), and IdentityBlockstore.has() reads
+    // key.multihash.code. A string CID there throws
+    // "Cannot read properties of undefined (reading 'code')" (HTTP 422 on a
+    // 5 MB pin attempt), so stat() must hand fs.stat() a CID object.
+    it('should pass a CID object to fs.stat() when given a string CID', async () => {
+      const statStub = sandbox.stub(uut.adapters.ipfs.ipfs.fs, 'stat').resolves({
+        cid: Cid.parse('bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m'),
+        fileSize: 5000000n
+      })
+
+      const result = await uut.stat({ cid: 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m' })
+
+      assert.isTrue(statStub.calledOnce)
+      const passed = statStub.firstCall.args[0]
+      assert.instanceOf(passed, Cid, 'fs.stat() must receive a CID object, not a string')
+      assert.property(passed, 'multihash', 'CID object exposes .multihash')
+      assert.equal(passed.toString(), 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m')
+      assert.equal(result.fileSize, 5000000)
+      assert.equal(result.cid, 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m')
+    })
+
+    it('should keep passing a CID object when given a CID object', async () => {
+      const cidObj = Cid.parse('bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m')
+      const statStub = sandbox.stub(uut.adapters.ipfs.ipfs.fs, 'stat').resolves({
+        cid: cidObj,
+        fileSize: 100n
+      })
+
+      await uut.stat({ cid: cidObj })
+
+      const passed = statStub.firstCall.args[0]
+      assert.strictEqual(passed, cidObj)
+      assert.property(passed, 'multihash')
+    })
+
     it('should handle  ipfs error', async () => {
       try {
         sandbox.stub(uut.adapters.ipfs.ipfs.fs, 'stat').throws(new Error('ipfs error'))
@@ -151,6 +189,9 @@ describe('#ipfs-use-case', () => {
 
       assert.isTrue(result)
       assert.isTrue(spy.called)
+      const passed = spy.firstCall.args[0]
+      assert.instanceOf(passed, Cid, 'fs.rm() must receive a CID object, not a string')
+      assert.property(passed, 'multihash')
       assert.equal(uut.cids.length, 1)
     })
 
