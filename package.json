@@ -5,6 +5,8 @@
   "main": "index.js",
   "type": "module",
   "scripts": {
+    "postinstall": "node patches/apply-patches.js",
+    "patch:deps": "node patches/apply-patches.js",
     "start": "node index.js",
     "test": "npm run test:unit",
     "test:all": "export SVC_ENV=test && c8 --reporter=text mocha --exit --timeout 15000 --recursive test/unit test/e2e/automated/",
