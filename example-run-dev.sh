@@ -63,5 +63,11 @@ export PORT=5040
 # Miner fee rate (sat/B) for the BCH transaction that funds each pin claim
 # (minimal-slp-wallet constructor `fee` option; library default is 1.2 sat/B).
 #export X402_CLAIM_FEE_RATE=2
+# Ordered CSV of consumer-api base URLs used as the PRIMARY UTXO source when
+# funding a pin claim. bch.fullstack.cash (fulcrum, the last resort) is rate
+# limited, so the consumer-api is preferred.
+#export X402_UTXO_CONSUMER_URLS=https://free-bch.fullstack.cash/,https://cashstack.tokentiger.com/
+# Last-resort fulcrum (bch-api) base URL for the funding UTXO fetch.
+#export X402_BCH_API_URL=https://bch.fullstack.cash/v6
 
 npm start

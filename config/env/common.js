@@ -79,6 +79,29 @@ function parsePositiveNumber (value, defaultValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue
 }
 
+// Parse a CSV list of positive integers (e.g. '5000,30000,90000'). Returns the
+// default array when the value is unset, blank, or contains no usable entries.
+function parsePositiveNumberList (value, defaultValue) {
+  if (value === undefined || value === null) return defaultValue
+  const parsed = String(value)
+    .split(',')
+    .map(part => Number(part.trim()))
+    .filter(num => Number.isFinite(num) && num > 0)
+  return parsed.length > 0 ? parsed : defaultValue
+}
+
+// Parse a CSV list of URLs (e.g. 'https://a.example/,https://b.example/').
+// Entries are trimmed and trailing slashes stripped. Returns the default array
+// when the value is unset, blank, or contains no usable entries.
+function parseUrlList (value, defaultValue) {
+  if (value === undefined || value === null || !String(value).trim()) return defaultValue
+  const parsed = String(value)
+    .split(',')
+    .map(part => part.trim().replace(/\/+$/, ''))
+    .filter(part => part.length > 0)
+  return parsed.length > 0 ? parsed : defaultValue
+}
+
 function toV2Caip2Network (raw) {
   const s = String(raw ?? '').trim()
   if (!s) return 'eip155:8453'
@@ -189,16 +212,48 @@ const x402Defaults = {
   claimRetryMultiplier: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MULTIPLIER, 3),
   claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000),
 
-  // Bounded retry of the BCH wallet funding call (wallet.initialize() +
-  // wallet.send()) when minimal-slp-wallet throws the transient pre-broadcast
-  // "UTXO list is empty" error because the psf-slp-indexer is a block behind
-  // the freshly confirmed top-up. Defaults: 4 attempts (1 try + 3 retries)
-  // with 5s / 15s / 45s backoff between attempts. Other errors are never
-  // retried.
-  fundRetryAttempts: parsePositiveNumber(process.env.X402_FUND_RETRY_ATTEMPTS, 4),
+  // Bounded retry of the BCH wallet funding call when the funding UTXO fetch
+  // returns no spendable UTXOs ("UTXO list is empty") or fails transiently
+  // ("UTXO fetch failed: ..."). A fresh set of UTXOs is fetched before every
+  // attempt. Defaults: 5 attempts (1 try + 4 retries) with an explicit
+  // 5s / 30s / 90s / 180s schedule (~5 min total) so a multi-minute indexer or
+  // consumer-api outage is ridden out. X402_FUND_RETRY_DELAYS_MS overrides the
+  // schedule with a CSV list; if X402_FUND_RETRY_BASE_DELAY_MS, _MULTIPLIER or
+  // _MAX_DELAY_MS are set instead, the exponential envelope is used. Other
+  // errors (insufficient balance, etc.) are never retried.
+  fundRetryAttempts: parsePositiveNumber(process.env.X402_FUND_RETRY_ATTEMPTS, 5),
+  fundRetryDelaysMs: parsePositiveNumberList(
+    process.env.X402_FUND_RETRY_DELAYS_MS,
+    [5000, 30000, 90000, 180000]
+  ),
   fundRetryBaseDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_BASE_DELAY_MS, 5000),
   fundRetryMultiplier: parsePositiveNumber(process.env.X402_FUND_RETRY_MULTIPLIER, 3),
-  fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 60000),
+  fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 180000),
+
+  // Ordered list of consumer-api base URLs used as the PRIMARY source for the
+  // stager wallet's spendable UTXOs when funding a pin claim
+  // (POST {base}/bch/utxos with { address }). Overridable via the CSV env var
+  // X402_UTXO_CONSUMER_URLS. free-bch is flaky from some vantages, so it is
+  // paired with cashstack.tokentiger.com, which serves the identical API.
+  utxoConsumerUrls: parseUrlList(
+    process.env.X402_UTXO_CONSUMER_URLS,
+    ['https://free-bch.fullstack.cash/', 'https://cashstack.tokentiger.com/']
+  ),
+
+  // Base URL of the bch-api (fulcrum) instance used to fetch the stager
+  // wallet's spendable UTXOs directly when funding a pin claim. The fulcrum
+  // endpoint (GET {bchApiUrl}/fulcrum/utxos/<address>) is the LAST RESORT only:
+  // bch.fullstack.cash has aggressive rate limits, so the consumer-api sources
+  // above (utxoConsumerUrls) are tried first.
+  bchApiUrl: (process.env.X402_BCH_API_URL || 'https://bch.fullstack.cash/v6')
+    .trim()
+    .replace(/\/+$/, ''),
+
+  // Short-lived cache (ms) of a NON-EMPTY funding-UTXO snapshot per address, so
+  // a retry within the same claim does not pay another consumer-api round trip
+  // (~4 s). Empty answers are never cached, and the entry is dropped once
+  // wallet.send() has spent the UTXOs.
+  utxoCacheTtlMs: parsePositiveNumber(process.env.X402_UTXO_CACHE_TTL_MS, 30000),
 
   // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
   // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet

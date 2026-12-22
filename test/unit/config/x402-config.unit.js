@@ -14,7 +14,7 @@ describe('#config/env/common x402 env parsing', () => {
     'X402_USDC_PAYTO_ADDRESS', 'X402_USDC_ASSET', 'X402_SPOT_RATE_URL',
     'X402_SPOT_BUFFER', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
     'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX',
-    'X402_CLAIM_FEE_RATE'
+    'X402_CLAIM_FEE_RATE', 'X402_UTXO_CONSUMER_URLS', 'X402_BCH_API_URL'
   ]
   const saved = {}
 
@@ -159,6 +159,33 @@ describe('#config/env/common x402 env parsing', () => {
     process.env.X402_CLAIM_FEE_RATE = 'not-a-number'
     const bad = await load('fee-bad')
     assert.equal(bad.x402.claimFeeRate, 2)
+  })
+
+  it('reads X402_UTXO_CONSUMER_URLS with consumer-api defaults and keeps fulcrum as last resort', async () => {
+    delete process.env.X402_UTXO_CONSUMER_URLS
+    delete process.env.X402_BCH_API_URL
+    const defaults = await load('utxo-default')
+    assert.deepEqual(defaults.x402.utxoConsumerUrls, [
+      'https://free-bch.fullstack.cash/',
+      'https://cashstack.tokentiger.com/'
+    ])
+    assert.equal(defaults.x402.bchApiUrl, 'https://bch.fullstack.cash/v6')
+
+    process.env.X402_UTXO_CONSUMER_URLS = ' https://a.example/ , https://b.example/ '
+    process.env.X402_BCH_API_URL = 'https://fulcrum.example/v6/'
+    const custom = await load('utxo-custom')
+    assert.deepEqual(custom.x402.utxoConsumerUrls, [
+      'https://a.example',
+      'https://b.example'
+    ])
+    assert.equal(custom.x402.bchApiUrl, 'https://fulcrum.example/v6')
+
+    process.env.X402_UTXO_CONSUMER_URLS = ' , '
+    const blank = await load('utxo-blank')
+    assert.deepEqual(blank.x402.utxoConsumerUrls, [
+      'https://free-bch.fullstack.cash/',
+      'https://cashstack.tokentiger.com/'
+    ])
   })
 })
 

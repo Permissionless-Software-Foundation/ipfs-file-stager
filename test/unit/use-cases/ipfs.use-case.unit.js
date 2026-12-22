@@ -939,6 +939,10 @@ describe('#ipfs-use-case', () => {
       sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(500)
       // Default: no existing pin record for this CID (fresh-CID paid path).
       sandbox.stub(uut, '_getPinRecord').resolves(null)
+      // Default: the funding UTXO fetch returns a spendable UTXO (no network).
+      sandbox.stub(uut, '_fetchFundingUtxos').resolves([
+        { tx_hash: 'ab'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+      ])
       // Keep retry backoff instantaneous in tests unless a test overrides it.
       uut.sleep = async () => {}
       sandbox.stub(uut, 'sleep').callsFake(async () => {})
@@ -1580,16 +1584,442 @@ describe('#ipfs-use-case', () => {
     })
   })
 
+  describe('#_fetchFundingUtxos (consumer-api primary, fulcrum last resort)', () => {
+    const WALLET_ADDRESS = OTHER_ADDRESS
+    const FULCRUM_BASE = 'https://fulcrum.example.com/v6'
+    const FREE_BCH_BASE = 'https://free-bch.example.com/'
+    const TOKENTIGER_BASE = 'https://cashstack.tokentiger.com/'
+    const FREE_BCH_URL = `${FREE_BCH_BASE}bch/utxos`
+    const TOKENTIGER_URL = `${TOKENTIGER_BASE}bch/utxos`
+    const FULCRUM_URL = `${FULCRUM_BASE}/fulcrum/utxos/${WALLET_ADDRESS}`
+    let origX402
+
+    beforeEach(() => {
+      origX402 = { ...uut.config.x402 }
+      uut.config.x402 = {
+        ...origX402,
+        bchApiUrl: FULCRUM_BASE,
+        utxoConsumerUrls: [FREE_BCH_BASE, TOKENTIGER_BASE]
+      }
+      uut.utxoCache.clear()
+    })
+
+    afterEach(() => {
+      uut.config.x402 = origX402
+    })
+
+    // Consumer-api response shape: [ { bchUtxos: [...] } ].
+    function consumerResponse (utxos) {
+      return { data: [{ bchUtxos: utxos }] }
+    }
+
+    it('should fetch and normalize UTXOs from the first consumer source (no fulcrum call)', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 982878, tx_hash: '11'.repeat(32), tx_pos: 1, value: 11468, isSlp: false },
+        { height: 982900, tx_hash: '22'.repeat(32), tx_pos: 0, value: 5000, isSlp: null }
+      ]))
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+        data: { success: true, utxos: [] }
+      })
+      const warn = sandbox.stub(console, 'warn')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: '11'.repeat(32), tx_pos: 1, value: 11468, height: 982878 },
+        { tx_hash: '22'.repeat(32), tx_pos: 0, value: 5000, height: 982900 }
+      ])
+      assert.equal(postStub.callCount, 1)
+      assert.equal(postStub.firstCall.args[0], FREE_BCH_URL)
+      assert.deepEqual(postStub.firstCall.args[1], { address: WALLET_ADDRESS })
+      assert.equal(postStub.firstCall.args[2].timeout, 15000)
+      assert.isFalse(getStub.called, 'must not call fulcrum when the consumer-api succeeds')
+      assert.isFalse(warn.called, 'a healthy primary consumer source must not warn')
+    })
+
+    it('should filter out SLP token UTXOs (isSlp === true)', async () => {
+      sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 700685, tx_hash: 'aa'.repeat(32), tx_pos: 0, value: 1000, isSlp: null },
+        { height: 717331, tx_hash: 'bb'.repeat(32), tx_pos: 1, value: 546, isSlp: true },
+        { height: 700686, tx_hash: 'cc'.repeat(32), tx_pos: 2, value: 19406, isSlp: false }
+      ]))
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: 'aa'.repeat(32), tx_pos: 0, value: 1000, height: 700685 },
+        { tx_hash: 'cc'.repeat(32), tx_pos: 2, value: 19406, height: 700686 }
+      ])
+    })
+
+    it('should accept a non-array consumer-api response carrying bchUtxos', async () => {
+      sandbox.stub(uut.axios, 'post').resolves({
+        data: {
+          address: WALLET_ADDRESS,
+          bchUtxos: [
+            { height: 700685, tx_hash: 'ab'.repeat(32), tx_pos: 0, value: 4000, isSlp: false }
+          ]
+        }
+      })
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: 'ab'.repeat(32), tx_pos: 0, value: 4000, height: 700685 }
+      ])
+    })
+
+    it('should fall back to the tokentiger consumer source when free-bch throws', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).rejects(new Error('Request failed with status code 422'))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([
+        { height: 700685, tx_hash: 'dd'.repeat(32), tx_pos: 0, value: 2000, isSlp: false }
+      ]))
+      const getStub = sandbox.stub(uut.axios, 'get')
+      const warn = sandbox.stub(console, 'warn')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: 'dd'.repeat(32), tx_pos: 0, value: 2000, height: 700685 }
+      ])
+      assert.equal(postStub.callCount, 2)
+      assert.equal(postStub.firstCall.args[0], FREE_BCH_URL)
+      assert.equal(postStub.secondCall.args[0], TOKENTIGER_URL)
+      assert.deepEqual(postStub.secondCall.args[1], { address: WALLET_ADDRESS })
+      assert.equal(postStub.secondCall.args[2].timeout, 15000)
+      assert.isFalse(getStub.called, 'must not call fulcrum while a consumer source answers')
+
+      const messages = warn.getCalls().map(c => String(c.args[0]))
+      const fallbackLog = messages.find(m => m.includes('[x402] UTXO source fallback:'))
+      assert.isString(fallbackLog, 'must log the consumer source fallback loudly')
+      assert.include(fallbackLog, TOKENTIGER_URL)
+      assert.include(fallbackLog, 'answered 200 in')
+      assert.include(fallbackLog, 'with 1 UTXO(s)')
+      assert.include(fallbackLog, 'earlier sources failed:')
+      assert.include(fallbackLog, '422')
+    })
+
+    it('should fall back to the tokentiger consumer source when free-bch returns an empty list', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([
+        { height: 700685, tx_hash: 'ee'.repeat(32), tx_pos: 0, value: 2500, isSlp: false }
+      ]))
+      const getStub = sandbox.stub(uut.axios, 'get')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: 'ee'.repeat(32), tx_pos: 0, value: 2500, height: 700685 }
+      ])
+      assert.equal(postStub.callCount, 2)
+      assert.isFalse(getStub.called, 'must not call fulcrum while a consumer source answers')
+    })
+
+    it('should fall back to the tokentiger consumer source when free-bch returns an unusable shape', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves({ data: { success: false } })
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([
+        { height: 700685, tx_hash: 'ef'.repeat(32), tx_pos: 0, value: 3000, isSlp: false }
+      ]))
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: 'ef'.repeat(32), tx_pos: 0, value: 3000, height: 700685 }
+      ])
+      assert.equal(postStub.callCount, 2)
+    })
+
+    it('should use fulcrum as the last resort and log a loud operator warning', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).rejects(new Error('free-bch 522'))
+      postStub.withArgs(TOKENTIGER_URL).rejects(new Error('tokentiger timeout'))
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+        data: {
+          success: true,
+          utxos: [
+            { height: 982878, tx_hash: '33'.repeat(32), tx_pos: 1, value: 11468 },
+            { height: 982900, tx_hash: '44'.repeat(32), tx_pos: 0, value: 5000 }
+          ]
+        }
+      })
+      const warn = sandbox.stub(console, 'warn')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: '33'.repeat(32), tx_pos: 1, value: 11468, height: 982878 },
+        { tx_hash: '44'.repeat(32), tx_pos: 0, value: 5000, height: 982900 }
+      ])
+      assert.equal(postStub.callCount, 2)
+      assert.equal(getStub.callCount, 1)
+      assert.equal(getStub.firstCall.args[0], FULCRUM_URL)
+      assert.equal(getStub.firstCall.args[1].timeout, 15000)
+
+      const messages = warn.getCalls().map(c => String(c.args[0]))
+      const lastResortLog = messages.find(m =>
+        m.includes('[x402] UTXO last-resort source (fulcrum) answered 200 in') &&
+        m.includes('with 2 UTXO(s)')
+      )
+      assert.isString(lastResortLog, 'must log the fulcrum last-resort hit loudly')
+      assert.include(lastResortLog, 'all consumer sources failed:')
+      assert.include(lastResortLog, 'free-bch 522')
+      assert.include(lastResortLog, 'tokentiger timeout')
+    })
+
+    it('should use fulcrum as the last resort when the consumer sources return empty lists', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([]))
+      sandbox.stub(uut.axios, 'get').resolves({
+        data: {
+          success: true,
+          utxos: [
+            { height: 982878, tx_hash: '55'.repeat(32), tx_pos: 0, value: 9000 }
+          ]
+        }
+      })
+      const warn = sandbox.stub(console, 'warn')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: '55'.repeat(32), tx_pos: 0, value: 9000, height: 982878 }
+      ])
+      const messages = warn.getCalls().map(c => String(c.args[0]))
+      assert.isTrue(
+        messages.some(m => m.includes('UTXO last-resort source (fulcrum)')),
+        'must flag the fulcrum last-resort hit'
+      )
+    })
+
+    it('should fall back to fulcrum when the consumer-api returns an unusable shape', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves({ data: [{ nope: true }] })
+      postStub.withArgs(TOKENTIGER_URL).resolves({ data: [{ nope: true }] })
+      sandbox.stub(uut.axios, 'get').resolves({
+        data: {
+          success: true,
+          utxos: [
+            { height: 982878, tx_hash: '66'.repeat(32), tx_pos: 0, value: 7000 }
+          ]
+        }
+      })
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [
+        { tx_hash: '66'.repeat(32), tx_pos: 0, value: 7000, height: 982878 }
+      ])
+    })
+
+    it('should throw "UTXO fetch failed" listing every source when all sources fail', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).rejects(new Error('Request failed with status code 422'))
+      postStub.withArgs(TOKENTIGER_URL).rejects(new Error('tokentiger ECONNRESET'))
+      sandbox.stub(uut.axios, 'get').rejects(new Error('fulcrum ECONNREFUSED'))
+
+      try {
+        await uut._fetchFundingUtxos(WALLET_ADDRESS)
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.match(err.message, /^UTXO fetch failed:/)
+        assert.include(err.message, FREE_BCH_URL)
+        assert.include(err.message, '422')
+        assert.include(err.message, TOKENTIGER_URL)
+        assert.include(err.message, 'ECONNRESET')
+        assert.include(err.message, FULCRUM_URL)
+        assert.include(err.message, 'ECONNREFUSED')
+        assert.isTrue(uut._isTransientUtxoError(err))
+      }
+    })
+
+    it('should return [] when every source answers validly but empty', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([]))
+      sandbox.stub(uut.axios, 'get').resolves({ data: { success: true, utxos: [] } })
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [])
+    })
+
+    it('should return [] when one source answered empty and the rest failed', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).rejects(new Error('tokentiger timeout'))
+      sandbox.stub(uut.axios, 'get').rejects(new Error('fulcrum ECONNREFUSED'))
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.deepEqual(utxos, [])
+    })
+
+    it('should honor a custom X402_UTXO_CONSUMER_URLS source list and fall back to the defaults when unset', async () => {
+      uut.config.x402.utxoConsumerUrls = ['https://custom-consumer.example/']
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 1, tx_hash: '77'.repeat(32), tx_pos: 0, value: 1000, isSlp: false }
+      ]))
+      const getStub = sandbox.stub(uut.axios, 'get')
+
+      const utxos = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.lengthOf(utxos, 1)
+      assert.equal(postStub.callCount, 1)
+      assert.equal(postStub.firstCall.args[0], 'https://custom-consumer.example/bch/utxos')
+      assert.isFalse(getStub.called)
+
+      // Unset / empty config list falls back to the built-in consumer defaults.
+      uut.config.x402.utxoConsumerUrls = undefined
+      postStub.resetHistory()
+      uut.utxoCache.clear()
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      assert.equal(postStub.firstCall.args[0], 'https://free-bch.fullstack.cash/bch/utxos')
+    })
+
+    it('should serve a non-empty snapshot from the short-lived cache (no second fetch)', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 1, tx_hash: '88'.repeat(32), tx_pos: 0, value: 1000, isSlp: false }
+      ]))
+
+      const first = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      const second = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.equal(postStub.callCount, 1, 'second call within the TTL must hit the cache')
+      assert.deepEqual(second, first)
+    })
+
+    it('should refetch once the cached snapshot is older than the TTL', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 1, tx_hash: '99'.repeat(32), tx_pos: 0, value: 1000, isSlp: false }
+      ]))
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      // Age the cached entry past the 30s TTL.
+      const entry = uut.utxoCache.get(WALLET_ADDRESS)
+      entry.ts = entry.ts - 60000
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      assert.equal(postStub.callCount, 2)
+    })
+
+    it('should never cache an empty answer (retries must see fresh data)', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([]))
+      sandbox.stub(uut.axios, 'get').resolves({ data: { success: true, utxos: [] } })
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.isFalse(uut.utxoCache.has(WALLET_ADDRESS))
+      assert.equal(postStub.callCount, 4)
+    })
+  })
+
   describe('#_fundBchPayment (transient empty-UTXO retry)', () => {
     const FUNDING_TXID = 'ab'.repeat(32)
     const FUND_ARGS = { address: PAYOUT_ADDRESS, satsRequired: 12000 }
+    const FUNDING_UTXOS = [
+      { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+    ]
 
     beforeEach(() => {
       sandbox.stub(uut, 'sleep').resolves()
-      sandbox.stub(uut.adapters.wallet.bchWallet, 'initialize').resolves()
+      sandbox.stub(uut, '_fetchFundingUtxos').resolves(FUNDING_UTXOS.map(u => ({ ...u })))
     })
 
-    it('should retry after the transient "UTXO list is empty" error and re-fetch UTXOs via initialize()', async () => {
+    it('should populate the wallet UTXO store before send and pass the right outputs', async () => {
+      let storeAtSend
+      let utxosAtSend
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+        .callsFake(async () => {
+          storeAtSend = uut.adapters.wallet.bchWallet.utxos.utxoStore
+          utxosAtSend = uut.adapters.wallet.bchWallet.utxos.utxoStore.bchUtxos
+          return FUNDING_TXID
+        })
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 1)
+      assert.deepEqual(sendStub.firstCall.args[0], [
+        { address: PAYOUT_ADDRESS, amountSat: 12000 }
+      ])
+      assert.deepEqual(utxosAtSend, FUNDING_UTXOS)
+      assert.isObject(storeAtSend)
+      assert.isFalse(uut.sleep.called)
+    })
+
+    it('should drop the short-lived UTXO snapshot after a successful send', async () => {
+      uut.utxoCache.set(FUND_ARGS.address, {
+        utxos: FUNDING_UTXOS.map(u => ({ ...u })),
+        ts: Date.now()
+      })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.isFalse(
+        uut.utxoCache.has(FUND_ARGS.address),
+        'spent UTXOs must not stay in the cache'
+      )
+    })
+
+    it('should drop the cached UTXO snapshot as soon as it is taken for the build', async () => {
+      let cacheHasAtSend
+      uut.utxoCache.set(FUND_ARGS.address, {
+        utxos: FUNDING_UTXOS.map(u => ({ ...u })),
+        ts: Date.now()
+      })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').callsFake(async () => {
+        cacheHasAtSend = uut.utxoCache.has(FUND_ARGS.address)
+        return FUNDING_TXID
+      })
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.isFalse(cacheHasAtSend, 'the snapshot must be dropped before send()')
+    })
+
+    it('should serialize concurrent funding calls for the same address', async () => {
+      const events = []
+      uut._fetchFundingUtxos.callsFake(async () => {
+        events.push('fetch')
+        return FUNDING_UTXOS.map(u => ({ ...u }))
+      })
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+      sendStub.onCall(0).callsFake(async () => {
+        events.push('send-1-start')
+        await new Promise(resolve => setTimeout(resolve, 30))
+        events.push('send-1-end')
+        return FUNDING_TXID
+      })
+      sendStub.onCall(1).callsFake(async () => {
+        events.push('send-2')
+        return FUNDING_TXID
+      })
+
+      const [txidA, txidB] = await Promise.all([
+        uut._fundBchPayment(FUND_ARGS),
+        uut._fundBchPayment(FUND_ARGS)
+      ])
+
+      assert.equal(txidA, FUNDING_TXID)
+      assert.equal(txidB, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 2)
+      assert.isBelow(
+        events.indexOf('send-1-end'),
+        events.lastIndexOf('fetch'),
+        'the second claim must not fetch/build until the first funding cycle finishes'
+      )
+    })
+
+    it('should retry after the transient "UTXO list is empty" error and re-fetch UTXOs', async () => {
+      const fetchStub = uut._fetchFundingUtxos
       const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
       sendStub.onCall(0).rejects(new Error('UTXO list is empty'))
       sendStub.onCall(1).resolves(FUNDING_TXID)
@@ -1600,9 +2030,9 @@ describe('#ipfs-use-case', () => {
       assert.equal(sendStub.callCount, 2)
       assert.deepEqual(sendStub.firstCall.args, [[{ address: PAYOUT_ADDRESS, amountSat: 12000 }]])
       assert.equal(
-        uut.adapters.wallet.bchWallet.initialize.callCount,
+        fetchStub.callCount,
         2,
-        'initialize() must re-fetch UTXOs before every attempt'
+        'UTXOs must be re-fetched before every attempt'
       )
       assert.equal(uut.sleep.callCount, 1)
       assert.equal(uut.sleep.firstCall.args[0], 5000)
@@ -1620,6 +2050,35 @@ describe('#ipfs-use-case', () => {
       assert.equal(uut.sleep.callCount, 1)
     })
 
+    it('should retry a transient "UTXO fetch failed" error', async () => {
+      uut._fetchFundingUtxos.onCall(0).rejects(new Error('UTXO fetch failed: https://free-bch.example/bch/utxos: 422; https://fulcrum.example/v6/fulcrum/utxos/x: ECONNRESET'))
+      uut._fetchFundingUtxos.onCall(1).resolves(FUNDING_UTXOS.map(u => ({ ...u })))
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 1)
+      assert.equal(uut._fetchFundingUtxos.callCount, 2)
+      assert.equal(uut.sleep.callCount, 1)
+    })
+
+    it('should throw "UTXO list is empty" and retry when the fetch returns no UTXOs', async () => {
+      uut._fetchFundingUtxos.resolves([])
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      try {
+        await uut._fundBchPayment(FUND_ARGS)
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'UTXO list is empty')
+      }
+
+      assert.isFalse(sendStub.called, 'must not call send() with an empty UTXO list')
+      assert.equal(uut._fetchFundingUtxos.callCount, 5)
+      assert.equal(uut.sleep.callCount, 4)
+    })
+
     it('should not retry non-transient errors (e.g. insufficient balance)', async () => {
       const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
         .rejects(new Error('Insufficient balance'))
@@ -1632,7 +2091,7 @@ describe('#ipfs-use-case', () => {
       }
 
       assert.equal(sendStub.callCount, 1, 'must not retry a non-transient error')
-      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 1)
+      assert.equal(uut._fetchFundingUtxos.callCount, 1)
       assert.isFalse(uut.sleep.called, 'must not back off on a non-transient error')
     })
 
@@ -1647,13 +2106,14 @@ describe('#ipfs-use-case', () => {
         assert.equal(err.message, 'UTXO list is empty')
       }
 
-      // Default: 4 attempts (1 try + 3 retries) with 5s / 15s / 45s backoff.
-      assert.equal(sendStub.callCount, 4)
-      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 4)
-      assert.equal(uut.sleep.callCount, 3)
-      assert.equal(uut.sleep.firstCall.args[0], 5000)
-      assert.equal(uut.sleep.secondCall.args[0], 15000)
-      assert.equal(uut.sleep.thirdCall.args[0], 45000)
+      // Default: 5 attempts (1 try + 4 retries) with 5s / 30s / 90s / 180s backoff.
+      assert.equal(sendStub.callCount, 5)
+      assert.equal(uut._fetchFundingUtxos.callCount, 5)
+      assert.equal(uut.sleep.callCount, 4)
+      assert.equal(uut.sleep.getCall(0).args[0], 5000)
+      assert.equal(uut.sleep.getCall(1).args[0], 30000)
+      assert.equal(uut.sleep.getCall(2).args[0], 90000)
+      assert.equal(uut.sleep.getCall(3).args[0], 180000)
     })
 
     it('should log the final failed attempt so a 422 carries its error text', async () => {
@@ -1668,10 +2128,10 @@ describe('#ipfs-use-case', () => {
         assert.equal(err.message, 'UTXO list is empty')
       }
 
-      assert.equal(sendStub.callCount, 4)
-      assert.equal(warn.callCount, 4)
+      assert.equal(sendStub.callCount, 5)
+      assert.equal(warn.callCount, 5)
       const last = warn.lastCall.args[0]
-      assert.include(last, 'attempt 4/4')
+      assert.include(last, 'attempt 5/5')
       assert.include(last, 'UTXO list is empty')
       assert.include(last, 'attempts exhausted')
     })
@@ -1683,7 +2143,7 @@ describe('#ipfs-use-case', () => {
 
       assert.equal(txid, FUNDING_TXID)
       assert.equal(sendStub.callCount, 1)
-      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 1)
+      assert.equal(uut._fetchFundingUtxos.callCount, 1)
       assert.isFalse(uut.sleep.called)
     })
 
@@ -1702,12 +2162,14 @@ describe('#ipfs-use-case', () => {
       }
 
       try {
-        // Defaults: 4 attempts, 5s then 15s then 45s (exponential x3, capped at 60s).
+        // Defaults: 5 attempts, delays 5s / 30s / 90s / 180s (~5 min envelope).
         const defaults = uut._getFundRetryConfig()
-        assert.equal(defaults.attempts, 4)
+        assert.equal(defaults.attempts, 5)
+        assert.deepEqual(defaults.delaysMs, [5000, 30000, 90000, 180000])
         assert.equal(uut._claimRetryDelay(1, defaults), 5000)
-        assert.equal(uut._claimRetryDelay(2, defaults), 15000)
-        assert.equal(uut._claimRetryDelay(3, defaults), 45000)
+        assert.equal(uut._claimRetryDelay(2, defaults), 30000)
+        assert.equal(uut._claimRetryDelay(3, defaults), 90000)
+        assert.equal(uut._claimRetryDelay(4, defaults), 180000)
 
         process.env.X402_FUND_RETRY_ATTEMPTS = '2'
         process.env.X402_FUND_RETRY_BASE_DELAY_MS = '100'
@@ -1715,6 +2177,7 @@ describe('#ipfs-use-case', () => {
         process.env.X402_FUND_RETRY_MAX_DELAY_MS = '150'
         const envCfg = uut._getFundRetryConfig()
         assert.equal(envCfg.attempts, 2)
+        assert.equal(envCfg.delaysMs, null)
         assert.equal(uut._claimRetryDelay(1, envCfg), 100)
         assert.equal(uut._claimRetryDelay(2, envCfg), 150)
 
