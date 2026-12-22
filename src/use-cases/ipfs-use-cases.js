@@ -985,12 +985,22 @@ class IpfsUseCases {
       throw new Error('The BCH wallet does not implement send(). Can not fund the pin claim.')
     }
 
+    // `address` above is the PAYOUT destination (the pin-service pool address).
+    // The funding UTXOs must be fetched for the WALLET's own address — the one
+    // the wallet signs for. Fetching the payout address's UTXOs and injecting
+    // them into the wallet store builds a tx that spends someone else's coins
+    // and fails node script verification (mandatory-script-verify-flag-failed).
+    const walletAddress = wallet.walletInfo?.address || wallet.walletInfo?.cashAddress
+    if (!walletAddress || typeof walletAddress !== 'string') {
+      throw new Error('The BCH wallet does not expose its address; cannot fetch funding UTXOs.')
+    }
+
     // Serialize funding per wallet address: two claims arriving together must
     // not read the same UTXO snapshot and build conflicting transactions (the
     // second would fail with already-spent inputs). The wait is at most one
     // funding cycle (a few seconds).
-    return this._withFundingLock(address, () =>
-      this._fundBchPaymentLocked({ address, satsRequired, wallet })
+    return this._withFundingLock(walletAddress, () =>
+      this._fundBchPaymentLocked({ address, satsRequired, wallet, walletAddress })
     )
   }
 
@@ -1013,22 +1023,22 @@ class IpfsUseCases {
     }
   }
 
-  async _fundBchPaymentLocked ({ address, satsRequired, wallet }) {
+  async _fundBchPaymentLocked ({ address, satsRequired, wallet, walletAddress }) {
     const cfg = this._getFundRetryConfig()
     let lastError
 
     for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
       try {
-        // Re-fetch the UTXO set on every attempt (the chain / indexer may have
-        // moved since the previous attempt).
-        const utxos = await this._fetchFundingUtxos(address)
+        // Re-fetch the wallet's UTXO set on every attempt (the chain / indexer
+        // may have moved since the previous attempt).
+        const utxos = await this._fetchFundingUtxos(walletAddress)
         if (!utxos || utxos.length === 0) {
           throw new Error('UTXO list is empty')
         }
 
         // Consume the short-lived snapshot at build time: a second claim must
         // not reuse UTXOs this one is about to spend.
-        if (this.utxoCache) this.utxoCache.delete(address)
+        if (this.utxoCache) this.utxoCache.delete(walletAddress)
 
         wallet.utxos = wallet.utxos || {}
         wallet.utxos.utxoStore = {
@@ -1042,7 +1052,7 @@ class IpfsUseCases {
         }
 
         // Those UTXOs are now spent: keep the cache clear for the next claim.
-        if (this.utxoCache) this.utxoCache.delete(address)
+        if (this.utxoCache) this.utxoCache.delete(walletAddress)
 
         if (attempt > 1) {
           console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (UTXO fetch recovered).`)

@@ -302,6 +302,9 @@ describe('#x402 402 quote prices from the CID real size', () => {
     uut.config.pinServiceUrl = 'https://pin.example.com'
     uut.pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
     sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: BIG_FILE_BYTES })
+    sandbox.stub(uut, '_fetchFundingUtxos').resolves([
+      { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+    ])
     sandbox.stub(uut, '_getPinServiceQuote').resolves({
       address: PAYOUT_ADDRESS,
       satsPerMb: 705
@@ -389,6 +392,9 @@ describe('#x402 402 quote prices from the CID real size', () => {
     uut.config.pinServiceUrl = 'https://pin.example.com'
     try {
       sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
+      sandbox.stub(uut, '_fetchFundingUtxos').resolves([
+        { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+      ])
       sandbox.stub(uut, '_getPinServiceQuote').resolves({
         address: PAYOUT_ADDRESS,
         satsPerMb: 2000

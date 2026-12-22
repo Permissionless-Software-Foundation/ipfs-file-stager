@@ -1923,6 +1923,9 @@ describe('#ipfs-use-case', () => {
   describe('#_fundBchPayment (transient empty-UTXO retry)', () => {
     const FUNDING_TXID = 'ab'.repeat(32)
     const FUND_ARGS = { address: PAYOUT_ADDRESS, satsRequired: 12000 }
+    // The mock wallet's walletInfo.address — the WALLET's own address, which is
+    // what the funding UTXOs must be fetched for (NOT the payout address).
+    const FUNDING_WALLET_ADDRESS = OTHER_ADDRESS
     const FUNDING_UTXOS = [
       { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
     ]
@@ -1930,6 +1933,60 @@ describe('#ipfs-use-case', () => {
     beforeEach(() => {
       sandbox.stub(uut, 'sleep').resolves()
       sandbox.stub(uut, '_fetchFundingUtxos').resolves(FUNDING_UTXOS.map(u => ({ ...u })))
+      uut.utxoCache.clear()
+    })
+
+    it('should fetch UTXOs for the wallet address, not the payout address', async () => {
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(uut._fetchFundingUtxos.callCount, 1)
+      assert.equal(
+        uut._fetchFundingUtxos.firstCall.args[0],
+        FUNDING_WALLET_ADDRESS,
+        'must fetch the wallet\'s own UTXOs (payout address UTXOs would fail script verification)'
+      )
+      assert.notEqual(uut._fetchFundingUtxos.firstCall.args[0], PAYOUT_ADDRESS)
+    })
+
+    it('regression: the injected UTXO store holds the WALLET-address UTXOs, never the payout ones', async () => {
+      // Artifact-level check (Block): assert what actually lands in the wallet
+      // store before signing, not just the fetch argument — a future refactor
+      // that mixes in UTXOs from another address (e.g. the payout address) must
+      // fail here.
+      const walletUtxos = [
+        { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+      ]
+      const payoutUtxos = [
+        { tx_hash: 'ef'.repeat(32), tx_pos: 1, value: 600, height: 900000 }
+      ]
+      uut._fetchFundingUtxos.callsFake(async (addr) => {
+        if (addr === FUNDING_WALLET_ADDRESS) return walletUtxos.map(u => ({ ...u }))
+        if (addr === PAYOUT_ADDRESS) return payoutUtxos.map(u => ({ ...u }))
+        return []
+      })
+
+      let injectedAtSend
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').callsFake(async () => {
+        injectedAtSend = uut.adapters.wallet.bchWallet.utxos.utxoStore.bchUtxos
+        return FUNDING_TXID
+      })
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.deepEqual(
+        injectedAtSend,
+        walletUtxos,
+        'the wallet store must contain exactly the wallet-address UTXO set'
+      )
+      for (const payoutUtxo of payoutUtxos) {
+        assert.notInclude(
+          injectedAtSend.map(u => u.tx_hash),
+          payoutUtxo.tx_hash,
+          'a payout-address UTXO must never be injected into the wallet store'
+        )
+      }
     })
 
     it('should populate the wallet UTXO store before send and pass the right outputs', async () => {
@@ -1955,7 +2012,7 @@ describe('#ipfs-use-case', () => {
     })
 
     it('should drop the short-lived UTXO snapshot after a successful send', async () => {
-      uut.utxoCache.set(FUND_ARGS.address, {
+      uut.utxoCache.set(FUNDING_WALLET_ADDRESS, {
         utxos: FUNDING_UTXOS.map(u => ({ ...u })),
         ts: Date.now()
       })
@@ -1964,19 +2021,19 @@ describe('#ipfs-use-case', () => {
       await uut._fundBchPayment(FUND_ARGS)
 
       assert.isFalse(
-        uut.utxoCache.has(FUND_ARGS.address),
+        uut.utxoCache.has(FUNDING_WALLET_ADDRESS),
         'spent UTXOs must not stay in the cache'
       )
     })
 
     it('should drop the cached UTXO snapshot as soon as it is taken for the build', async () => {
       let cacheHasAtSend
-      uut.utxoCache.set(FUND_ARGS.address, {
+      uut.utxoCache.set(FUNDING_WALLET_ADDRESS, {
         utxos: FUNDING_UTXOS.map(u => ({ ...u })),
         ts: Date.now()
       })
       sandbox.stub(uut.adapters.wallet.bchWallet, 'send').callsFake(async () => {
-        cacheHasAtSend = uut.utxoCache.has(FUND_ARGS.address)
+        cacheHasAtSend = uut.utxoCache.has(FUNDING_WALLET_ADDRESS)
         return FUNDING_TXID
       })
 
