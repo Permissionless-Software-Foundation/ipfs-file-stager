@@ -218,6 +218,14 @@ const x402Defaults = {
   fundRetryMultiplier: parsePositiveNumber(process.env.X402_FUND_RETRY_MULTIPLIER, 3),
   fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 180000),
 
+  // Base URL of the bch-api (fulcrum) instance used to fetch the stager
+  // wallet's spendable UTXOs directly when funding a pin claim. The fulcrum
+  // endpoint (GET {bchApiUrl}/fulcrum/utxos/<address>) is fast and reliable;
+  // the free-bch consumer-api /bch/utxos route is only a fallback.
+  bchApiUrl: (process.env.X402_BCH_API_URL || 'https://bch.fullstack.cash/v6')
+    .trim()
+    .replace(/\/+$/, ''),
+
   // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
   // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet
   // constructor option `fee` (advancedOptions.fee), which it stores as

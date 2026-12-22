@@ -49,7 +49,11 @@ const DEFAULT_CID_SIZES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 // a block behind, so a UTXO is marked `isSlp: null` and excluded from
 // bchUtxos -> the send throws one of these errors. A fresh wallet.initialize()
 // re-fetches the UTXOs, so these errors are safe to retry.
-const TRANSIENT_UTXO_ERROR = /UTXO list is empty/i
+const TRANSIENT_UTXO_ERROR = /UTXO list is empty|UTXO fetch failed/i
+
+// Bounded timeout for each funding-UTXO source (fulcrum and the consumer-api
+// fallback). A hung endpoint must not stall the claim request forever.
+const UTXO_FETCH_TIMEOUT_MS = 15000
 
 class IpfsUseCases {
   constructor (localConfig = {}) {
@@ -86,6 +90,7 @@ class IpfsUseCases {
     this._satsPaidToAddress = this._satsPaidToAddress.bind(this)
     this._normalizeAddress = this._normalizeAddress.bind(this)
     this._fundBchPayment = this._fundBchPayment.bind(this)
+    this._fetchFundingUtxos = this._fetchFundingUtxos.bind(this)
     this._getClaimRetryConfig = this._getClaimRetryConfig.bind(this)
     this._getFundRetryConfig = this._getFundRetryConfig.bind(this)
     this._isTransientUtxoError = this._isTransientUtxoError.bind(this)
@@ -774,14 +779,113 @@ class IpfsUseCases {
     }
   }
 
+  // Fetch the stager wallet's spendable BCH UTXOs directly, instead of going
+  // through the free-bch consumer-api that minimal-slp-wallet's initialize()
+  // uses (that proxy is IPFS-coordinated, lags, and is currently down with
+  // HTTP 422 "No BCH Wallet Service provider available yet").
+  //
+  // Primary: bch-api's fulcrum endpoint
+  //   GET {bchApiUrl}/fulcrum/utxos/<address>
+  //   -> { success: true, utxos: [{ height, tx_hash, tx_pos, value }, ...] }
+  // Fast (~0.3s) and returns exactly the fields minimal-slp-wallet's send()
+  // needs (tx_hash, tx_pos, value). Note: the stager wallet holds no SLP
+  // tokens, and fulcrum does not report `isSlp`, so the primary path uses all
+  // the UTXOs it returns.
+  //
+  // Fallback (when fulcrum throws, returns an unusable response, or returns an
+  // empty list): the consumer-api route POST {apiServer}bch/utxos with
+  // { address }. Its response is an array whose [0].bchUtxos holds the UTXO
+  // list, each item tagged with `isSlp`. Token UTXOs (isSlp === true) are
+  // filtered out.
+  //
+  // Throws 'UTXO fetch failed: ...' (a transient error) only when neither
+  // source yields a usable list.
+  async _fetchFundingUtxos (address) {
+    if (!address || typeof address !== 'string') {
+      throw new Error('UTXO fetch failed: address is required to fetch UTXOs.')
+    }
+
+    const timeout = UTXO_FETCH_TIMEOUT_MS
+    const normalize = (utxo) => ({
+      tx_hash: utxo?.tx_hash ?? utxo?.txid,
+      tx_pos: utxo?.tx_pos ?? utxo?.vout,
+      value: utxo?.value,
+      height: utxo?.height
+    })
+
+    // 1. Primary: fulcrum via bch-api.
+    const apiBase = String(
+      this.config?.x402?.bchApiUrl || 'https://bch.fullstack.cash/v6'
+    ).replace(/\/+$/, '')
+    const fulcrumUrl = `${apiBase}/fulcrum/utxos/${address}`
+
+    let primaryErr
+    let primaryEmpty = false
+    try {
+      const response = await this.axios.get(fulcrumUrl, { timeout })
+      const data = response?.data
+      if (data?.success !== true || !Array.isArray(data.utxos)) {
+        primaryErr = new Error(
+          `fulcrum response was not usable (success=${data?.success}, ` +
+          `utxos is array=${Array.isArray(data?.utxos)})`
+        )
+      } else {
+        const utxos = data.utxos.map(normalize)
+        if (utxos.length > 0) return utxos
+        // Valid but empty: still give the fallback a chance (the consumer-api
+        // may see a UTXO fulcrum has not indexed yet).
+        primaryEmpty = true
+      }
+    } catch (err) {
+      primaryErr = err
+    }
+
+    // 2. Fallback: consumer-api /bch/utxos.
+    const consumerBase = String(
+      this.config?.apiServer || 'https://free-bch.fullstack.cash/'
+    ).replace(/\/+$/, '') + '/'
+    const consumerUrl = `${consumerBase}bch/utxos`
+
+    try {
+      const response = await this.axios.post(consumerUrl, { address }, { timeout })
+      const data = response?.data
+      const entry = Array.isArray(data) ? data[0] : data
+      if (!Array.isArray(entry?.bchUtxos)) {
+        throw new Error('consumer-api response did not contain a bchUtxos array')
+      }
+      return entry.bchUtxos
+        .filter(utxo => utxo?.isSlp !== true)
+        .map(normalize)
+    } catch (fallbackErr) {
+      // The primary succeeded with an empty list: that is a valid answer (no
+      // spendable UTXOs yet), so return [] instead of masking it with an error.
+      if (primaryEmpty) {
+        console.warn(
+          '[x402] UTXO fallback failed after fulcrum returned an empty list: ' +
+          `${fallbackErr.message || fallbackErr}`
+        )
+        return []
+      }
+
+      const primaryMsg = String(primaryErr?.message || primaryErr || 'unknown primary error')
+      const fallbackMsg = String(fallbackErr?.message || fallbackErr || 'unknown fallback error')
+      throw new Error(
+        `UTXO fetch failed: fulcrum: ${primaryMsg}; consumer-api: ${fallbackMsg}`
+      )
+    }
+  }
+
   // Broadcast the BCH payment that funds a pin claim, from the stager wallet.
   //
-  // Retries only the transient "UTXO list is empty" condition (no spendable
-  // UTXOs because the psf-slp-indexer is a block behind the wallet's top-up).
-  // wallet.send() throws that error before any transaction is built or
-  // broadcast, so retrying can not double-spend. Each attempt calls
-  // wallet.initialize() again to re-fetch the UTXOs from the indexer. Every
-  // other error (insufficient balance, etc.) is thrown immediately.
+  // Every attempt fetches a fresh UTXO set directly (fulcrum, with a
+  // consumer-api fallback) and injects it into the wallet's UTXO store before
+  // calling wallet.send(). wallet.initialize() is never called: it fetches via
+  // the (lagging / down) consumer-api and overwrites the store.
+  //
+  // Retries only transient conditions: an empty UTXO list or a failed UTXO
+  // fetch. wallet.send() throws the empty-UTXO error before any transaction is
+  // built or broadcast, so retrying can not double-spend. Every other error
+  // (insufficient balance, etc.) is thrown immediately.
   async _fundBchPayment (inObj = {}) {
     const { address, satsRequired } = inObj
 
@@ -795,10 +899,17 @@ class IpfsUseCases {
 
     for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
       try {
-        // Re-fetch the UTXO set on every attempt (the SLP indexer may have
-        // caught up since the previous attempt).
-        if (typeof wallet.initialize === 'function') {
-          await wallet.initialize()
+        // Re-fetch the UTXO set on every attempt (the chain / indexer may have
+        // moved since the previous attempt).
+        const utxos = await this._fetchFundingUtxos(address)
+        if (!utxos || utxos.length === 0) {
+          throw new Error('UTXO list is empty')
+        }
+
+        wallet.utxos = wallet.utxos || {}
+        wallet.utxos.utxoStore = {
+          ...(wallet.utxos.utxoStore || {}),
+          bchUtxos: utxos
         }
 
         const paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
@@ -807,7 +918,7 @@ class IpfsUseCases {
         }
 
         if (attempt > 1) {
-          console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (SLP indexer caught up).`)
+          console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (UTXO fetch recovered).`)
         }
         return paymentTxid
       } catch (err) {
@@ -815,10 +926,9 @@ class IpfsUseCases {
 
         const reason = String(err.message || err).replace(/\.$/, '')
 
-        // Only the pre-broadcast empty-UTXO condition is transient.
+        // Only the pre-broadcast empty-UTXO / failed-fetch conditions are transient.
         if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) {
-          // Log the final outcome too, so a 422 carries its error text in the log
-          // (attempt 4 used to fail silently after the 3 retry warnings).
+          // Log the final outcome too, so a 422 carries its error text in the log.
           console.warn(
             `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
             `${reason}` +
@@ -833,7 +943,7 @@ class IpfsUseCases {
         console.warn(
           `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
           `${reason}. ` +
-          `The SLP indexer is likely a block behind; re-fetching UTXOs in ${delayMs}ms.`
+          `Re-fetching UTXOs in ${delayMs}ms.`
         )
         await this.sleep(delayMs)
       }
@@ -843,15 +953,16 @@ class IpfsUseCases {
     throw lastError
   }
 
-  // True only for the transient pre-broadcast empty-UTXO errors.
+  // True for the transient pre-broadcast UTXO errors: minimal-slp-wallet's
+  // empty-UTXO errors and our own 'UTXO fetch failed: ...' error.
   _isTransientUtxoError (err) {
     const message = String(err?.message || err || '')
     return TRANSIENT_UTXO_ERROR.test(message)
   }
 
   // Retry configuration for funding the pin claim from the stager wallet.
-  // Retries happen only on the transient "UTXO list is empty" error. Env
-  // overrides:
+  // Retries happen only on transient UTXO errors (empty list or failed fetch).
+  // Env overrides:
   //   X402_FUND_RETRY_ATTEMPTS      (default 5 attempts = 1 try + 4 retries)
   //   X402_FUND_RETRY_DELAYS_MS     (default 5000,30000,90000,180000)
   //   X402_FUND_RETRY_BASE_DELAY_MS (default 5000, only with a multiplier/max envelope)
