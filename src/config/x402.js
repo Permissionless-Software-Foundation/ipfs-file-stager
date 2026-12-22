@@ -18,6 +18,7 @@ import {
   resolveRequiredSatsBCH
 } from '../lib/x402/quote.js'
 import { createCidSizeResolver, readUseCases } from '../lib/x402/cid-size-resolver.js'
+import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 
 const DEFAULT_DESCRIPTION = 'Access to protected ipfs-file-stager resources'
 const DEFAULT_TIMEOUT_SECONDS = 120
@@ -198,6 +199,7 @@ export function extractCidFromContext (context) {
 // 402 quote is never rejected as underpaying.
 export function buildDynamicPrice (opts = {}) {
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
+  const quoteStore = opts.quoteStore || defaultQuoteStore
   const network = opts.network || config.x402?.network
   const sizeResolver = opts.sizeResolver || createCidSizeResolver({
     stat: opts.stat,
@@ -222,10 +224,10 @@ export function buildDynamicPrice (opts = {}) {
 
   return async function dynamicPrice (context) {
     const sizeInMb = extractSizeInMbFromContext(context)
+    const cid = extractCidFromContext(context)
     let fileSizeBytes = sizeInMb > 0 ? Math.ceil(sizeInMb * 1e6) : 0
 
     if (!(sizeInMb > 0)) {
-      const cid = extractCidFromContext(context)
       if (!cid) {
         warn('[x402] no sizeInMb declared and no cid in request; quoting the minimum charge.')
       } else if (!sizeResolver.hasStat()) {
@@ -254,6 +256,19 @@ export function buildDynamicPrice (opts = {}) {
         amount = parity.requiredUsdcAtomic
       } catch (err) {
         warn(`[x402] failed to compute the sats-cover quote for ${fileSizeBytes} bytes: ${err.message || err}. Using the size quote.`)
+      }
+    }
+
+    // Quote authority for the replay window: record the exact amount returned
+    // in the 402 for this CID, so generatePinClaim() can accept a payment that
+    // covered the quote it was given even if the spot/sats rate ticks before
+    // the handler runs. Only real 402 quotes are recorded (the size-guard 409
+    // path never reaches dynamicPrice).
+    if (cid && typeof quoteStore?.record === 'function') {
+      try {
+        quoteStore.record(cid, amount)
+      } catch {
+        // A quote-store failure must never break the 402 response.
       }
     }
 
@@ -308,6 +323,7 @@ export function buildX402Routes (apiPrefix, opts = {}) {
     sizeCacheMaxEntries: opts.sizeCacheMaxEntries,
     sizeCache: opts.sizeCache,
     nowFn: opts.nowFn,
+    quoteStore: opts.quoteStore,
     warn: opts.warn
   })
   const dynamicPayTo = buildDynamicPayTo()

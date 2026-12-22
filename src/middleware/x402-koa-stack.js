@@ -93,7 +93,8 @@ export function applyX402KoaStack (app, opts = {}) {
     sizeCacheTtlMs: opts.sizeCacheTtlMs,
     sizeCacheMaxEntries: opts.sizeCacheMaxEntries,
     sizeCache: opts.sizeCache,
-    nowFn: opts.nowFn
+    nowFn: opts.nowFn,
+    quoteStore: opts.quoteStore
   })
 
   let facilitatorClient = opts.facilitatorClient

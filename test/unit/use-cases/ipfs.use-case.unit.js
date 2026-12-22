@@ -13,6 +13,7 @@ import adapters from '../mocks/adapters/index.js'
 import PSFFPPMock from '../mocks/psffpp-mock.js'
 // Unit under test (uut)
 import IpfsUseCase from '../../../src/use-cases/ipfs-use-cases.js'
+import { createQuoteStore } from '../../../src/lib/x402/quote-store.js'
 import {
   recordPaymentFacilitator,
   resetPaymentFacilitatorRegistry
@@ -45,6 +46,8 @@ describe('#ipfs-use-case', () => {
     uut.PSFFPP = PSFFPPMock.PSFFPPMock
     uut.requiredSatsBCH = PSFFPPMock.requiredSatsBCH
     uut.config.pinServiceUrl = 'https://pin.example.com'
+    // Isolate the quote store per test (no cross-test quote leakage).
+    uut.quoteStore = createQuoteStore()
   })
 
   afterEach(() => {
@@ -86,6 +89,18 @@ describe('#ipfs-use-case', () => {
       assert.isString(uut.cids[0].timestamp)
     })
 
+    it('should record the uploaded file size for the CID', async () => {
+      const fileMock = {
+        originalFilename: 'big.bin',
+        size: 5000000,
+        filepath: 'big.bin'
+      }
+      sandbox.stub(uut.fs, 'createReadStream').returns('content')
+      const result = await uut.upload({ file: fileMock })
+
+      assert.equal(uut.cidSizes.get(result.cid), 5000000)
+    })
+
     it('should handle error if file size is too large', async () => {
       try {
         const fileMock = {
@@ -125,6 +140,30 @@ describe('#ipfs-use-case', () => {
       assert.isObject(result)
       assert.property(result, 'fileSize')
       assert.property(result, 'cid')
+    })
+
+    it('should return the size recorded at upload without calling ipfs.fs.stat', async () => {
+      const uploadedCid = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
+      const fsStat = sandbox.stub(uut.adapters.ipfs.ipfs.fs, 'stat').rejects(new Error('block unreachable'))
+      uut.cidSizes.set(uploadedCid, 5000000)
+
+      const result = await uut.stat({ cid: uploadedCid })
+
+      assert.equal(result.cid, uploadedCid)
+      assert.equal(result.fileSize, 5000000)
+      assert.isFalse(fsStat.called, 'stat() must not touch IPFS for a recorded CID')
+    })
+
+    it('should fall back to ipfs.fs.stat when the CID has no recorded size', async () => {
+      const fsStat = sandbox.stub(uut.adapters.ipfs.ipfs.fs, 'stat').resolves({
+        cid: Cid.parse('bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m'),
+        fileSize: 1234n
+      })
+
+      const result = await uut.stat({ cid: 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m' })
+
+      assert.isTrue(fsStat.calledOnce)
+      assert.equal(result.fileSize, 1234)
     })
 
     // Regression: @helia/unixfs stat() inspects multi-block unixfs 'file'
@@ -1073,6 +1112,117 @@ describe('#ipfs-use-case', () => {
       })
       assert.isTrue(result.success)
       assert.equal(result.x402.requiredUsdc, 0.01)
+    })
+
+    describe('quote authority for the replay window', () => {
+      // Fresh computation for 1 MB at 2000 sats/MB, $500/BCH, 1.1 buffer = 11000.
+      const OTHER_CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
+
+      function stubPaidClaim () {
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([
+          { txid: BCH_FUNDING_TXID, vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }] }
+        ])
+      }
+
+      it('should accept a payment that covered its recorded 402 quote after a price tick', async () => {
+        stubPaidClaim()
+        const sendStub = uut.adapters.wallet.bchWallet.send
+        // 402 quote was produced at a slightly lower price (10943 atomic);
+        // the handler's fresh computation is now 11000 atomic.
+        uut.quoteStore.record(CID, '10943')
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment('10943')
+        })
+
+        assert.isTrue(result.success)
+        assert.equal(result.x402.amountAtomic, '10943')
+        assert.equal(result.x402.requiredUsdc, 0.010943)
+        assert.isTrue(sendStub.calledOnce)
+      })
+
+      it('should reject the recorded quote as underpaid once its TTL has expired', async () => {
+        stubPaidClaim()
+        let now = 1000
+        uut.quoteStore = createQuoteStore({ ttlMs: 60000, nowFn: () => now })
+        uut.quoteStore.record(CID, '10943')
+        now += 60001
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment('10943')
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'underpaid')
+        }
+
+        assert.isFalse(uut.adapters.wallet.bchWallet.send.called)
+      })
+
+      it('should reject a payment that is below the recorded quote', async () => {
+        stubPaidClaim()
+        const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'x' })
+        uut.quoteStore.record(CID, '10943')
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment('10942')
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'underpaid')
+        }
+
+        assert.isFalse(uut.adapters.wallet.bchWallet.send.called)
+        assert.isFalse(claimStub.called)
+      })
+
+      it('should ignore a recorded quote for a different CID', async () => {
+        stubPaidClaim()
+        uut.quoteStore.record(OTHER_CID, '10943')
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment('10943')
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'underpaid')
+        }
+
+        assert.isFalse(uut.adapters.wallet.bchWallet.send.called)
+      })
+
+      it('should keep rejecting underpayment when no quote was recorded', async () => {
+        stubPaidClaim()
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment('10999')
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'underpaid')
+        }
+
+        assert.isFalse(uut.adapters.wallet.bchWallet.send.called)
+      })
     })
 
     describe('settlement ledger + claim retry', () => {

@@ -26,7 +26,8 @@ import {
 } from '../lib/x402/payment-header.js'
 import { getPaymentReference } from '../lib/x402/payment-reference.js'
 import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
-import { computeRequiredUsdcAtomic } from '../lib/x402/quote.js'
+import { computeRequiredUsdcAtomic, minUsdcAtomic } from '../lib/x402/quote.js'
+import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
@@ -99,11 +100,20 @@ class IpfsUseCases {
       adapters: this.adapters,
       config: this.config
     })
+    // Quote authority: the 402 middleware records the amount it quoted per CID
+    // in the same store (default: the process-wide singleton), so a payment
+    // that covered its quote is accepted during the replay window even if the
+    // spot rate ticks before the handler runs.
+    this.quoteStore = localConfig.quoteStore || defaultQuoteStore
     // Injectable for tests; real retries use wall-clock delays.
     this.sleep = localConfig.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)))
 
     // State
     this.cids = []
+    // Upload-time CID -> byte size. Files uploaded through this process have a
+    // known size, so stat() does not need the staged IPFS block to still be
+    // reachable (a stat() timeout used to yield a 409/504 on the paid path).
+    this.cidSizes = new Map()
   }
 
   // Recieve a file via HTTP. Add it to the IPFS node.
@@ -141,6 +151,13 @@ class IpfsUseCases {
 
       const cid = fileData.toString()
 
+      // Record the size from the multipart upload so stat() (and therefore the
+      // x402 CID size resolver and the handler's underpayment check) can
+      // resolve this CID's size without a live IPFS block lookup.
+      if (Number.isFinite(Number(size)) && Number(size) > 0) {
+        this.cidSizes.set(cid, Number(size))
+      }
+
       // Add the CID to the state.
       const now = new Date()
       this.cids.push({
@@ -174,6 +191,18 @@ class IpfsUseCases {
   async stat (inObj = {}) {
     try {
       const { cid } = inObj
+
+      // Size recorded at upload time: no IPFS lookup needed for a file this
+      // process already staged.
+      const cidStr = typeof cid === 'string' ? cid : (typeof cid?.toString === 'function' ? cid.toString() : null)
+      if (cidStr && this.cidSizes && this.cidSizes.has(cidStr)) {
+        const outObj = {
+          cid: cidStr,
+          fileSize: this.cidSizes.get(cidStr)
+        }
+        console.log(`${JSON.stringify(outObj, null, 2)}`)
+        return outObj
+      }
 
       const cidObj = this._toCid(cid)
       const stats = await this.adapters.ipfs.ipfs.fs.stat(cidObj)
@@ -217,6 +246,8 @@ class IpfsUseCases {
       if (index !== -1) {
         this.cids.splice(index, 1)
       }
+      // The staged block is gone; drop the recorded upload size too.
+      if (this.cidSizes) this.cidSizes.delete(cid.cid)
     }
     return true
   }
@@ -475,11 +506,32 @@ class IpfsUseCases {
         fileSizeBytes,
         satsRequired
       })
-      const requiredUsdc = Number(requiredUsdcAtomic) / 1e6
+
+      // Quote authority for the replay window: a payment that covered the 402
+      // quote for THIS cid is accepted even if a later spot/sats tick made the
+      // freshly computed requirement slightly higher. effective required is
+      // min(computed, recorded quote); a payment below both is still rejected.
+      let effectiveRequiredUsdcAtomic = requiredUsdcAtomic
+      const recordedQuote = typeof this.quoteStore?.lookup === 'function'
+        ? this.quoteStore.lookup(cid)
+        : null
+      if (recordedQuote) {
+        const effective = minUsdcAtomic(requiredUsdcAtomic, recordedQuote.amountAtomic)
+        if (effective) {
+          effectiveRequiredUsdcAtomic = effective
+          if (effective !== String(requiredUsdcAtomic)) {
+            console.log(
+              `[x402] honoring recorded 402 quote for CID ${cid}: ` +
+              `${recordedQuote.amountAtomic} atomic (fresh quote ${requiredUsdcAtomic} atomic).`
+            )
+          }
+        }
+      }
+      const requiredUsdc = Number(effectiveRequiredUsdcAtomic) / 1e6
 
       const paymentCheck = validatePaymentCoversQuote({
         payment: x402Payment,
-        requiredUsdcAtomic,
+        requiredUsdcAtomic: effectiveRequiredUsdcAtomic,
         requiredUsdc,
         payTo: this.config.x402?.usdcPayToAddress
       })

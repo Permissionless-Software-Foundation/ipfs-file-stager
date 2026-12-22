@@ -33,12 +33,26 @@ import { usageMiddleware } from '../src/use-cases/usage-use-cases.js'
 import wlogger from '../src/adapters/wlogger.js'
 import Controllers from '../src/controllers/index.js'
 import { applyPassportMods } from '../config/passport.js'
+import { PricingProvider } from '../src/use-cases/pricing-provider.js'
+import { createQuoteStore } from '../src/lib/x402/quote-store.js'
 
 class Server {
   constructor () {
     // Encapsulate dependencies
     this.adminLib = new AdminLib()
-    this.controllers = new Controllers()
+    // ONE PricingProvider shared by the x402 402 middleware (DynamicPrice) and
+    // the generatePinClaim handler, so both quote/compute from the same cached
+    // spot and council sats/MB rates (two instances drifted by 0.1% between
+    // the 402 quote and the handler's underpayment check).
+    this.pricingProvider = new PricingProvider({ config })
+    // ONE quote store shared by the 402 middleware (records the quoted amount
+    // per CID) and the handler (accepts a payment that covered its quote during
+    // the replay window).
+    this.quoteStore = createQuoteStore()
+    this.controllers = new Controllers({
+      pricingProvider: this.pricingProvider,
+      quoteStore: this.quoteStore
+    })
     this.mongoose = mongoose
     this.config = config
     this.process = process
@@ -93,6 +107,11 @@ class Server {
       app.use(koaBody({ multipart: true }))
       applyX402KoaStack(app, {
         config: this.config,
+        // Share the PricingProvider with the IPFS use-cases (constructed above)
+        // so the 402 quote and the handler see the same cached rates, and the
+        // quote store so the 402 quote is authoritative for the replay window.
+        pricingProvider: this.pricingProvider,
+        quoteStore: this.quoteStore,
         // Lazy accessor: use-cases are initialized after the middleware stack
         // is registered, but exist by the time any request is served. Used by
         // the pin-claim dedupe pre-check mounted before the x402 402 gate, and
