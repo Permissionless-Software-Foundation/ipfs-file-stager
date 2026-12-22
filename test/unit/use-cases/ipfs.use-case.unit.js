@@ -1950,6 +1950,45 @@ describe('#ipfs-use-case', () => {
       assert.notEqual(uut._fetchFundingUtxos.firstCall.args[0], PAYOUT_ADDRESS)
     })
 
+    it('regression: the injected UTXO store holds the WALLET-address UTXOs, never the payout ones', async () => {
+      // Artifact-level check (Block): assert what actually lands in the wallet
+      // store before signing, not just the fetch argument — a future refactor
+      // that mixes in UTXOs from another address (e.g. the payout address) must
+      // fail here.
+      const walletUtxos = [
+        { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 }
+      ]
+      const payoutUtxos = [
+        { tx_hash: 'ef'.repeat(32), tx_pos: 1, value: 600, height: 900000 }
+      ]
+      uut._fetchFundingUtxos.callsFake(async (addr) => {
+        if (addr === FUNDING_WALLET_ADDRESS) return walletUtxos.map(u => ({ ...u }))
+        if (addr === PAYOUT_ADDRESS) return payoutUtxos.map(u => ({ ...u }))
+        return []
+      })
+
+      let injectedAtSend
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').callsFake(async () => {
+        injectedAtSend = uut.adapters.wallet.bchWallet.utxos.utxoStore.bchUtxos
+        return FUNDING_TXID
+      })
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.deepEqual(
+        injectedAtSend,
+        walletUtxos,
+        'the wallet store must contain exactly the wallet-address UTXO set'
+      )
+      for (const payoutUtxo of payoutUtxos) {
+        assert.notInclude(
+          injectedAtSend.map(u => u.tx_hash),
+          payoutUtxo.tx_hash,
+          'a payout-address UTXO must never be injected into the wallet store'
+        )
+      }
+    })
+
     it('should populate the wallet UTXO store before send and pass the right outputs', async () => {
       let storeAtSend
       let utxosAtSend
