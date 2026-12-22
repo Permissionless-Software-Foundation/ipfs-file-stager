@@ -73,7 +73,7 @@ describe('#applyX402KoaStack', () => {
       facilitatorClient: makeFakeFacilitatorClient(),
       pricingProvider: fakePricingProvider
     })
-    assert.equal(useCalls.length, 3, 'should register pin-dedupe pre-check + bridge + koaConnect middleware')
+    assert.equal(useCalls.length, 4, 'should register pin-dedupe + size-guard pre-checks + bridge + koaConnect middleware')
     // Let the eager facilitator initialize() settle before the test ends.
     await new Promise(resolve => setTimeout(resolve, 10))
   })
@@ -97,7 +97,7 @@ describe('#applyX402KoaStack', () => {
       })
     })
 
-    assert.lengthOf(useCalls, 3)
+    assert.lengthOf(useCalls, 4)
     const ctx = {
       method: 'POST',
       path: '/ipfs/generatePinClaim',
@@ -109,6 +109,39 @@ describe('#applyX402KoaStack', () => {
     assert.isFalse(nextCalled, 'already-pinned CID must not reach the 402 middleware')
     assert.equal(ctx.status, 200)
     assert.deepEqual(ctx.body, pinned)
+    // Let the eager facilitator initialize() settle before the test ends.
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+
+  it('mounts the CID size guard before the x402 payment middleware and rejects unstattable CIDs with 409', async () => {
+    const useCalls = []
+    const app = { use: (fn) => useCalls.push(fn) }
+    applyX402KoaStack(app, {
+      config: { ...config, env: 'development' },
+      facilitatorClient: makeFakeFacilitatorClient(),
+      pricingProvider: fakePricingProvider,
+      getUseCases: () => ({
+        ipfs: {
+          checkAlreadyPinned: async () => null,
+          stat: async () => { throw new Error('ipfs timeout') }
+        }
+      })
+    })
+
+    assert.lengthOf(useCalls, 4)
+    const ctx = {
+      method: 'POST',
+      path: '/ipfs/generatePinClaim',
+      request: { body: { cid: 'bafy', filename: 'f.txt' } }
+    }
+    let nextCalled = false
+    await useCalls[1](ctx, async () => { nextCalled = true })
+
+    assert.isFalse(nextCalled, 'unstattable CID must not reach the 402 middleware')
+    assert.equal(ctx.status, 409)
+    assert.isFalse(ctx.body.success)
+    assert.equal(ctx.body.status, 409)
+    assert.include(ctx.body.message, 'bafy')
     // Let the eager facilitator initialize() settle before the test ends.
     await new Promise(resolve => setTimeout(resolve, 10))
   })

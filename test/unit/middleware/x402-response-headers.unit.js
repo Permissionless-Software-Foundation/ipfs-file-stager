@@ -99,12 +99,30 @@ function request (port, { headers = {}, body = '{}' } = {}) {
   })
 }
 
-function buildApp (facilitatorClient) {
+function buildApp (facilitatorClient, opts = {}) {
   const app = new Koa()
+  if (opts.parseBody) {
+    // Mirror koa-body in bin/server.js: parse the JSON body BEFORE the x402
+    // stack so the pre-checks see ctx.request.body.
+    app.use(async (ctx, next) => {
+      if (ctx.method === 'POST') {
+        const chunks = []
+        for await (const chunk of ctx.req) chunks.push(chunk)
+        const raw = Buffer.concat(chunks).toString('utf8')
+        try {
+          ctx.request.body = raw ? JSON.parse(raw) : {}
+        } catch {
+          ctx.request.body = {}
+        }
+      }
+      await next()
+    })
+  }
   applyX402KoaStack(app, {
     config: { ...config, env: 'development' },
     facilitatorClient,
-    pricingProvider: fakePricingProvider,
+    pricingProvider: opts.pricingProvider || fakePricingProvider,
+    getUseCases: opts.getUseCases,
     syncFacilitatorOnStart: true
   })
   app.use(ctx => {
@@ -219,6 +237,107 @@ describe('#x402 response headers (raw HTTP)', () => {
       assert.equal(settlement.success, true)
       assert.equal(settlement.transaction, '0x' + 'ab'.repeat(32))
       assert.deepEqual(JSON.parse(res.body), { success: true, route: 'generatePinClaim' })
+    } finally {
+      await closeServer(server)
+    }
+  })
+
+  it('CID with a failing stat() returns 409 JSON with no PAYMENT-REQUIRED header and no settlement', async () => {
+    const facilitator = makeFakeFacilitatorClient()
+    const CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
+    const stat = async () => { throw new Error('ipfs stat timeout') }
+    const server = await startServer(buildApp(facilitator, {
+      parseBody: true,
+      getUseCases: () => ({
+        ipfs: {
+          checkAlreadyPinned: async () => null,
+          stat
+        }
+      })
+    }))
+    try {
+      const res = await request(server.address().port, {
+        body: JSON.stringify({ cid: CID, filename: 'big.bin' })
+      })
+
+      assert.equal(res.status, 409)
+      assert.equal(headerValues(res.rawHeaders, 'PAYMENT-REQUIRED').length, 0)
+      assert.equal(headerValues(res.rawHeaders, 'PAYMENT-RESPONSE').length, 0)
+      const body = JSON.parse(res.body)
+      assert.isFalse(body.success)
+      assert.equal(body.status, 409)
+      assert.include(body.message, CID)
+      assert.include(body.message, 'no payment taken')
+      assert.equal(facilitator.calls.verify, 0, 'must not verify a payment')
+      assert.equal(facilitator.calls.settle, 0, 'must not settle a payment')
+    } finally {
+      await closeServer(server)
+    }
+  })
+
+  it('CID success path still returns 402 with a CID-derived quote and stats only once', async () => {
+    const facilitator = makeFakeFacilitatorClient()
+    const CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
+    const BIG_BYTES = 10 * 1024 * 1024
+    let statCalls = 0
+    const bytesPricingProvider = {
+      async priceRequestBytes (bytes) {
+        const mb = Math.max(1, Math.ceil(bytes / 1e6))
+        return { usdcAtomic: String(10000 * mb), usdc: (10000 * mb) / 1e6, satsPerMb: 705 }
+      }
+    }
+    const server = await startServer(buildApp(facilitator, {
+      parseBody: true,
+      pricingProvider: bytesPricingProvider,
+      getUseCases: () => ({
+        ipfs: {
+          checkAlreadyPinned: async () => null,
+          stat: async () => {
+            statCalls++
+            return { cid: CID, fileSize: BIG_BYTES }
+          }
+        }
+      })
+    }))
+    try {
+      const res = await request(server.address().port, {
+        body: JSON.stringify({ cid: CID, filename: 'big.bin' })
+      })
+
+      assert.equal(res.status, 402)
+      const values = headerValues(res.rawHeaders, 'PAYMENT-REQUIRED')
+      assert.lengthOf(values, 1)
+      const paymentRequired = decodeBase64Json(values[0])
+      assert.equal(paymentRequired.accepts[0].amount, '110000', 'quote must come from the real 10 MB CID size')
+      assert.notEqual(paymentRequired.accepts[0].amount, '10000', 'must not quote the floor')
+      assert.equal(statCalls, 1, 'pre-check stat must be reused by the 402 quote')
+      assert.equal(facilitator.calls.verify, 0)
+    } finally {
+      await closeServer(server)
+    }
+  })
+
+  it('declared sizeInMb skips the pre-check stat and still gets the normal 402', async () => {
+    const facilitator = makeFakeFacilitatorClient()
+    const CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
+    let statCalls = 0
+    const server = await startServer(buildApp(facilitator, {
+      parseBody: true,
+      getUseCases: () => ({
+        ipfs: {
+          checkAlreadyPinned: async () => null,
+          stat: async () => { statCalls++ }
+        }
+      })
+    }))
+    try {
+      const res = await request(server.address().port, {
+        body: JSON.stringify({ cid: CID, filename: 'big.bin', sizeInMb: 10 })
+      })
+
+      assert.equal(res.status, 402)
+      assert.lengthOf(headerValues(res.rawHeaders, 'PAYMENT-REQUIRED'), 1)
+      assert.equal(statCalls, 0, 'declared size must not trigger a stat')
     } finally {
       await closeServer(server)
     }
