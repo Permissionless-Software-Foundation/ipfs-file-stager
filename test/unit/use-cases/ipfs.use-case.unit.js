@@ -1276,4 +1276,139 @@ describe('#ipfs-use-case', () => {
       })
     })
   })
+
+  describe('#_fundBchPayment (transient empty-UTXO retry)', () => {
+    const FUNDING_TXID = 'ab'.repeat(32)
+    const FUND_ARGS = { address: PAYOUT_ADDRESS, satsRequired: 12000 }
+
+    beforeEach(() => {
+      sandbox.stub(uut, 'sleep').resolves()
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'initialize').resolves()
+    })
+
+    it('should retry after the transient "UTXO list is empty" error and re-fetch UTXOs via initialize()', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+      sendStub.onCall(0).rejects(new Error('UTXO list is empty'))
+      sendStub.onCall(1).resolves(FUNDING_TXID)
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 2)
+      assert.deepEqual(sendStub.firstCall.args, [[{ address: PAYOUT_ADDRESS, amountSat: 12000 }]])
+      assert.equal(
+        uut.adapters.wallet.bchWallet.initialize.callCount,
+        2,
+        'initialize() must re-fetch UTXOs before every attempt'
+      )
+      assert.equal(uut.sleep.callCount, 1)
+      assert.equal(uut.sleep.firstCall.args[0], 5000)
+    })
+
+    it('should also retry the token variant "BCH UTXO list is empty"', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+      sendStub.onCall(0).rejects(new Error('BCH UTXO list is empty'))
+      sendStub.onCall(1).resolves(FUNDING_TXID)
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 2)
+      assert.equal(uut.sleep.callCount, 1)
+    })
+
+    it('should not retry non-transient errors (e.g. insufficient balance)', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+        .rejects(new Error('Insufficient balance'))
+
+      try {
+        await uut._fundBchPayment(FUND_ARGS)
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'Insufficient balance')
+      }
+
+      assert.equal(sendStub.callCount, 1, 'must not retry a non-transient error')
+      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 1)
+      assert.isFalse(uut.sleep.called, 'must not back off on a non-transient error')
+    })
+
+    it('should throw the last error when the retry attempts are exhausted', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+        .rejects(new Error('UTXO list is empty'))
+
+      try {
+        await uut._fundBchPayment(FUND_ARGS)
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'UTXO list is empty')
+      }
+
+      // Default: 4 attempts (1 try + 3 retries) with 5s / 15s / 45s backoff.
+      assert.equal(sendStub.callCount, 4)
+      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 4)
+      assert.equal(uut.sleep.callCount, 3)
+      assert.equal(uut.sleep.firstCall.args[0], 5000)
+      assert.equal(uut.sleep.secondCall.args[0], 15000)
+      assert.equal(uut.sleep.thirdCall.args[0], 45000)
+    })
+
+    it('should make a single attempt when the send succeeds by default', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 1)
+      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 1)
+      assert.isFalse(uut.sleep.called)
+    })
+
+    it('should honor X402_FUND_RETRY_* env overrides', () => {
+      const keys = [
+        'X402_FUND_RETRY_ATTEMPTS',
+        'X402_FUND_RETRY_BASE_DELAY_MS',
+        'X402_FUND_RETRY_MULTIPLIER',
+        'X402_FUND_RETRY_MAX_DELAY_MS',
+        'X402_FUND_RETRY_DELAYS_MS'
+      ]
+      const saved = {}
+      for (const key of keys) {
+        saved[key] = process.env[key]
+        delete process.env[key]
+      }
+
+      try {
+        // Defaults: 4 attempts, 5s then 15s then 45s (exponential x3, capped at 60s).
+        const defaults = uut._getFundRetryConfig()
+        assert.equal(defaults.attempts, 4)
+        assert.equal(uut._claimRetryDelay(1, defaults), 5000)
+        assert.equal(uut._claimRetryDelay(2, defaults), 15000)
+        assert.equal(uut._claimRetryDelay(3, defaults), 45000)
+
+        process.env.X402_FUND_RETRY_ATTEMPTS = '2'
+        process.env.X402_FUND_RETRY_BASE_DELAY_MS = '100'
+        process.env.X402_FUND_RETRY_MULTIPLIER = '2'
+        process.env.X402_FUND_RETRY_MAX_DELAY_MS = '150'
+        const envCfg = uut._getFundRetryConfig()
+        assert.equal(envCfg.attempts, 2)
+        assert.equal(uut._claimRetryDelay(1, envCfg), 100)
+        assert.equal(uut._claimRetryDelay(2, envCfg), 150)
+
+        process.env.X402_FUND_RETRY_DELAYS_MS = '7, 9'
+        const explicit = uut._getFundRetryConfig()
+        assert.deepEqual(explicit.delaysMs, [7, 9])
+        assert.equal(uut._claimRetryDelay(1, explicit), 7)
+        assert.equal(uut._claimRetryDelay(2, explicit), 9)
+      } finally {
+        for (const key of keys) {
+          if (saved[key] === undefined) {
+            delete process.env[key]
+          } else {
+            process.env[key] = saved[key]
+          }
+        }
+      }
+    })
+  })
 })
