@@ -13,6 +13,8 @@ import config from '../../config/index.js'
 import wlogger from '../adapters/wlogger.js'
 import { x402ExpressReqBridge } from './x402-req-bridge.js'
 import { createX402PinDedupeMiddleware } from './x402-pin-dedupe.js'
+import { createX402CidSizeGuardMiddleware } from './x402-cid-size-guard.js'
+import { createCidSizeResolver } from '../lib/x402/cid-size-resolver.js'
 import {
   buildX402Routes,
   getX402Settings,
@@ -38,6 +40,19 @@ export function applyX402KoaStack (app, opts = {}) {
     return
   }
 
+  // Shared CID size resolver: the pre-check stat() is cached and reused by the
+  // 402 quote in dynamicPrice() (no double stat, same timeout).
+  const sizeResolver = opts.sizeResolver || createCidSizeResolver({
+    stat: opts.stat,
+    getUseCases: opts.getUseCases,
+    useCases: opts.useCases,
+    statTimeoutMs: opts.statTimeoutMs,
+    sizeCacheTtlMs: opts.sizeCacheTtlMs,
+    sizeCacheMaxEntries: opts.sizeCacheMaxEntries,
+    sizeCache: opts.sizeCache,
+    nowFn: opts.nowFn
+  })
+
   // Pin-claim dedupe guard: must run BEFORE the x402 payment middleware so an
   // already-pinned CID gets a 200 (with its existing claim) and never reaches
   // the 402 gate / facilitator verify+settle flow.
@@ -45,6 +60,21 @@ export function applyX402KoaStack (app, opts = {}) {
     config: cfg,
     apiPrefix: cfg.apiPrefix,
     getUseCases: opts.getUseCases
+  }))
+
+  // CID size guard: runs BEFORE the x402 payment middleware so a CID-carrying
+  // request whose size cannot be resolved (stat error/timeout) returns a clear
+  // 409 with no PAYMENT-REQUIRED header and no payment taken, instead of
+  // quoting the floor and recreating the sign-then-422 loop. A successful
+  // lookup is cached for the 402 quote.
+  app.use(createX402CidSizeGuardMiddleware({
+    config: cfg,
+    apiPrefix: cfg.apiPrefix,
+    resolveSizeBytes: sizeResolver.resolveSizeBytes,
+    warn: (...args) => {
+      if (typeof wlogger.warn === 'function') wlogger.warn(...args)
+      else console.warn(...args)
+    }
   }))
 
   app.use(x402ExpressReqBridge())
@@ -57,7 +87,13 @@ export function applyX402KoaStack (app, opts = {}) {
     // IPFS stat() when the client does not declare sizeInMb.
     stat: opts.stat,
     getUseCases: opts.getUseCases,
-    requiredSatsBCH: opts.requiredSatsBCH
+    requiredSatsBCH: opts.requiredSatsBCH,
+    sizeResolver,
+    statTimeoutMs: opts.statTimeoutMs,
+    sizeCacheTtlMs: opts.sizeCacheTtlMs,
+    sizeCacheMaxEntries: opts.sizeCacheMaxEntries,
+    sizeCache: opts.sizeCache,
+    nowFn: opts.nowFn
   })
 
   let facilitatorClient = opts.facilitatorClient

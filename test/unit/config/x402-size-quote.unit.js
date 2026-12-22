@@ -259,6 +259,28 @@ describe('#x402 402 quote prices from the CID real size', () => {
     assert.isTrue(stat.calledOnce, 'stat() should be cached per CID')
   })
 
+  it('reuses a shared CID size resolver so a pre-check stat is not repeated by the 402 quote', async () => {
+    const pricingProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
+    const expected = await pricingProvider.priceRequestBytes(BIG_FILE_BYTES)
+    const stat = sandbox.stub().resolves({ cid: CID, fileSize: BIG_FILE_BYTES })
+    const { createCidSizeResolver } = await import('../../../src/lib/x402/cid-size-resolver.js')
+    const sizeResolver = createCidSizeResolver({ stat })
+
+    // Pre-check resolves + caches the size before the 402 gate runs.
+    assert.equal(await sizeResolver.resolveSizeBytes(CID), BIG_FILE_BYTES)
+
+    const priceFn = buildDynamicPrice({
+      pricingProvider,
+      network: 'eip155:8453',
+      sizeResolver,
+      warn: () => {}
+    })
+    const quote = await priceFn(makeContext({ cid: CID, filename: 'big.bin' }))
+
+    assert.equal(quote.amount, expected.usdcAtomic)
+    assert.isTrue(stat.calledOnce, 'the shared resolver must reuse the pre-check stat')
+  })
+
   it('parity: the 402 amount for the 10 MB CID is accepted by generatePinClaim()', async () => {
     adapters.localdb.X402Settlement._reset()
     const middlewareProvider = makePricingProvider({ satsPerMb: 705, usdPerBch: 500 })
