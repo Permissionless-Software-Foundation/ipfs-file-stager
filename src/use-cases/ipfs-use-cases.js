@@ -90,6 +90,7 @@ class IpfsUseCases {
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
+    this._logPinClaimTiming = this._logPinClaimTiming.bind(this)
     this.checkAlreadyPinned = this.checkAlreadyPinned.bind(this)
     this._getPinRecord = this._getPinRecord.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
@@ -621,6 +622,15 @@ class IpfsUseCases {
   // 4. Funds the BCH payment from the stager wallet, then proceeds through
   //    master's existing createPinClaim() -> psffpp.createPinClaimBCH() path.
   async generatePinClaim (inObj = {}) {
+    // Per-phase wall-clock timings for the paid (x402) path. Logging only:
+    // nothing here changes behavior, retries, or timeouts.
+    const timingStart = this.nowFn()
+    const timings = { validate: 0, fund: 0, claim: 0, settle: 0 }
+    let phase = 'validate'
+    let phaseStart = timingStart
+    let failedPhase = null
+    let paymentTxid
+
     try {
       const { cid, filename, x402Payment } = inObj
 
@@ -732,17 +742,28 @@ class IpfsUseCases {
         )
       }
 
-      let paymentTxid
+      // Payment verification + quote check (and replay reservation) all ran
+      // before any BCH was spent: everything up to here is the validate phase.
+      timings.validate = this.nowFn() - phaseStart
+      phaseStart = this.nowFn()
+      phase = 'fund'
+
       let claim
 
       try {
         // Fund the BCH payment from the stager wallet (broadcast once).
         paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+        timings.fund = this.nowFn() - phaseStart
+        phaseStart = this.nowFn()
+        phase = 'claim'
 
         // Proceed through master's existing createPinClaimBCH path, retrying the
         // claim (not the broadcast) while the freshly broadcast BCH tx
         // propagates to the indexer.
         claim = await this._createPinClaimWithRetry({ cid, filename, paymentTxid })
+        timings.claim = this.nowFn() - phaseStart
+        phaseStart = this.nowFn()
+        phase = 'settle'
 
         // Mark the payment consumed and link USDC-in -> BCH-out.
         await this.settlementLedger.markSettled({
@@ -752,7 +773,14 @@ class IpfsUseCases {
           paymentTxid,
           claimTxid: claim.claimTxid
         })
+        timings.settle = this.nowFn() - phaseStart
+        phase = 'done'
       } catch (err) {
+        failedPhase = phase
+        if (timings[failedPhase] === 0) {
+          timings[failedPhase] = this.nowFn() - phaseStart
+        }
+
         // Leave the payment unconsumed (status failed) so the same payment
         // reference can be retried after operator intervention.
         try {
@@ -769,6 +797,15 @@ class IpfsUseCases {
 
         throw err
       }
+
+      this._logPinClaimTiming({
+        cid,
+        paymentTxid,
+        ok: true,
+        failedPhase: null,
+        timings,
+        totalMs: this.nowFn() - timingStart
+      })
 
       return {
         success: true,
@@ -787,8 +824,40 @@ class IpfsUseCases {
         }
       }
     } catch (err) {
+      if (!failedPhase) {
+        failedPhase = phase
+        if (timings[failedPhase] === 0) {
+          timings[failedPhase] = this.nowFn() - phaseStart
+        }
+      }
+      this._logPinClaimTiming({
+        cid: inObj.cid,
+        paymentTxid,
+        ok: false,
+        failedPhase,
+        timings,
+        totalMs: this.nowFn() - timingStart
+      })
       console.error('Error in ipfs-use-cases.js/generatePinClaim(): ', err)
       throw err
+    }
+  }
+
+  // One structured timing line for every generatePinClaim() run (success and
+  // failure). Logging only; never throws.
+  _logPinClaimTiming ({ cid, paymentTxid, ok, failedPhase, timings, totalMs }) {
+    const line =
+      `[x402] generatePinClaim timing cid=${cid || 'none'} ` +
+      `paymentTxid=${paymentTxid || 'none'} ok=${ok} ` +
+      `failedPhase=${failedPhase || 'none'} ` +
+      `validate=${timings.validate} fund=${timings.fund} ` +
+      `claim=${timings.claim} settle=${timings.settle} ` +
+      `total=${totalMs}`
+
+    if (ok) {
+      console.log(line)
+    } else {
+      console.error(line)
     }
   }
 
@@ -1028,10 +1097,14 @@ class IpfsUseCases {
     let lastError
 
     for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
+      let fetchMs = 0
+      let sendMs = 0
+      let phaseStart = this.nowFn()
       try {
         // Re-fetch the wallet's UTXO set on every attempt (the chain / indexer
         // may have moved since the previous attempt).
         const utxos = await this._fetchFundingUtxos(walletAddress)
+        fetchMs = this.nowFn() - phaseStart
         if (!utxos || utxos.length === 0) {
           throw new Error('UTXO list is empty')
         }
@@ -1046,7 +1119,13 @@ class IpfsUseCases {
           bchUtxos: utxos
         }
 
-        const paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
+        let paymentTxid
+        phaseStart = this.nowFn()
+        try {
+          paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
+        } finally {
+          sendMs = this.nowFn() - phaseStart
+        }
         if (!paymentTxid) {
           throw new Error('Failed to broadcast the BCH payment for the pin claim.')
         }
@@ -1054,12 +1133,21 @@ class IpfsUseCases {
         // Those UTXOs are now spent: keep the cache clear for the next claim.
         if (this.utxoCache) this.utxoCache.delete(walletAddress)
 
+        console.log(
+          `[x402] BCH funding timing attempt=${attempt}/${cfg.attempts} ok=true ` +
+          `fetchMs=${fetchMs} sendMs=${sendMs}`
+        )
         if (attempt > 1) {
           console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (UTXO fetch recovered).`)
         }
         return paymentTxid
       } catch (err) {
         lastError = err
+
+        console.log(
+          `[x402] BCH funding timing attempt=${attempt}/${cfg.attempts} ok=false ` +
+          `fetchMs=${fetchMs} sendMs=${sendMs}`
+        )
 
         const reason = String(err.message || err).replace(/\.$/, '')
 
@@ -1217,20 +1305,35 @@ class IpfsUseCases {
     let lastError
 
     for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
+      const attemptStart = this.nowFn()
       try {
         const claim = await this.createPinClaim({ cid, filename, paymentTxid })
+        const durationMs = this.nowFn() - attemptStart
+        console.log(
+          `[x402] pin claim attempt ${attempt}/${cfg.attempts} duration=${durationMs}ms ` +
+          `ok=true paymentTxid=${paymentTxid}`
+        )
         if (attempt > 1) {
           console.log(`[x402] pin claim succeeded on attempt ${attempt}/${cfg.attempts} for paymentTxid ${paymentTxid}`)
         }
         return claim
       } catch (err) {
         lastError = err
-        if (attempt >= cfg.attempts) break
+        const durationMs = this.nowFn() - attemptStart
+        const reason = String(err.message || err).replace(/\.$/, '')
+
+        if (attempt >= cfg.attempts) {
+          console.warn(
+            `[x402] pin claim attempt ${attempt}/${cfg.attempts} failed for paymentTxid ${paymentTxid}: ` +
+            `${reason}. duration=${durationMs}ms (attempts exhausted — giving up)`
+          )
+          break
+        }
 
         const delayMs = this._claimRetryDelay(attempt, cfg)
         console.warn(
           `[x402] pin claim attempt ${attempt}/${cfg.attempts} failed for paymentTxid ${paymentTxid}: ` +
-          `${String(err.message || err).replace(/\.$/, '')}. Retrying in ${delayMs}ms.`
+          `${reason}. Retrying in ${delayMs}ms. duration=${durationMs}ms`
         )
         await this.sleep(delayMs)
       }

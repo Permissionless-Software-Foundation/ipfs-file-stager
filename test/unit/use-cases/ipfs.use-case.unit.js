@@ -1582,6 +1582,183 @@ describe('#ipfs-use-case', () => {
         }
       })
     })
+
+    describe('phase timing logs', () => {
+      const PAYMENT_TX_BODY = {
+        txid: BCH_FUNDING_TXID,
+        vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }]
+      }
+
+      // Parse the structured summary line into key=value pairs (loose: the
+      // values stay strings, assertions convert/compare as needed).
+      function parseTimingLine (line) {
+        assert.include(line, '[x402] generatePinClaim timing')
+        const pairs = {}
+        for (const token of String(line).split(/\s+/)) {
+          const idx = token.indexOf('=')
+          if (idx > 0) pairs[token.slice(0, idx)] = token.slice(idx + 1)
+        }
+        return pairs
+      }
+
+      function timingCalls (stub) {
+        return stub.getCalls()
+          .map(c => String(c.args[0]))
+          .filter(msg => msg.includes('[x402] generatePinClaim timing'))
+      }
+
+      it('should log one timing summary line with all phases on success', async () => {
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([PAYMENT_TX_BODY])
+        const log = sandbox.stub(console, 'log')
+        const error = sandbox.stub(console, 'error')
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        // Existing behavior unchanged.
+        assert.isTrue(result.success)
+        assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(result.claimTxid, 'fake-claim-txid')
+        assert.isTrue(sendStub.calledOnce)
+
+        const calls = timingCalls(log)
+        assert.lengthOf(calls, 1, 'exactly one summary timing line on success')
+        const pairs = parseTimingLine(calls[0])
+        assert.equal(pairs.cid, CID)
+        assert.equal(pairs.paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(pairs.ok, 'true')
+        assert.equal(pairs.failedPhase, 'none')
+        for (const key of ['validate', 'fund', 'claim', 'settle', 'total']) {
+          assert.match(pairs[key], /^\d+$/, `${key} must be an integer ms value`)
+        }
+        const phaseSum = ['validate', 'fund', 'claim', 'settle']
+          .reduce((sum, key) => sum + Number(pairs[key]), 0)
+        assert.isAtLeast(Number(pairs.total), phaseSum)
+        assert.lengthOf(timingCalls(error), 0, 'no failure timing line on success')
+      })
+
+      it('should log failedPhase=claim on claim failure and keep retry semantics unchanged', async () => {
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const claimStub = sandbox.stub(uut, 'createPinClaim')
+          .rejects(new Error('Payment TX not found on the blockchain.'))
+        const log = sandbox.stub(console, 'log')
+        const error = sandbox.stub(console, 'error')
+        const warn = sandbox.stub(console, 'warn')
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.include(err.message, 'Failed to create pin claim after 3 attempt(s)')
+        }
+
+        // Existing retry behavior unchanged: 3 attempts, 5s then 15s backoff.
+        assert.equal(claimStub.callCount, 3)
+        assert.equal(uut.sleep.callCount, 2)
+        assert.equal(uut.sleep.firstCall.args[0], 5000)
+        assert.equal(uut.sleep.secondCall.args[0], 15000)
+
+        const calls = timingCalls(error)
+        assert.lengthOf(calls, 1, 'exactly one summary timing line on failure')
+        const pairs = parseTimingLine(calls[0])
+        assert.equal(pairs.cid, CID)
+        assert.equal(pairs.paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(pairs.ok, 'false')
+        assert.equal(pairs.failedPhase, 'claim')
+        for (const key of ['validate', 'fund', 'claim', 'settle', 'total']) {
+          assert.match(pairs[key], /^\d+$/)
+        }
+        assert.equal(pairs.settle, '0', 'phases after the failure are not timed')
+        assert.lengthOf(timingCalls(log), 0, 'no success timing line on failure')
+
+        // One attempt timing line per failed attempt (including the last one).
+        const attemptLines = warn.getCalls()
+          .map(c => String(c.args[0]))
+          .filter(msg => msg.includes('[x402] pin claim attempt'))
+        assert.lengthOf(attemptLines, 3)
+        for (let i = 0; i < attemptLines.length; i++) {
+          assert.include(attemptLines[i], `pin claim attempt ${i + 1}/3`)
+          assert.match(attemptLines[i], /duration=\d+ms/)
+        }
+      })
+
+      it('should log failedPhase=validate with paymentTxid=none when validation rejects before funding', async () => {
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(console, 'log')
+        const error = sandbox.stub(console, 'error')
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment('5000')
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 402)
+          assert.include(err.message, 'underpaid')
+        }
+
+        // Existing behavior unchanged: no BCH spent on an underpaid request.
+        assert.isFalse(sendStub.called)
+
+        const calls = timingCalls(error)
+        assert.lengthOf(calls, 1)
+        const pairs = parseTimingLine(calls[0])
+        assert.equal(pairs.ok, 'false')
+        assert.equal(pairs.failedPhase, 'validate')
+        assert.equal(pairs.paymentTxid, 'none')
+        assert.match(pairs.validate, /^\d+$/)
+        for (const key of ['fund', 'claim', 'settle']) {
+          assert.equal(pairs[key], '0')
+        }
+      })
+
+      it('should log a duration for every pin claim attempt (success and failure)', async () => {
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const claimStub = sandbox.stub(uut, 'createPinClaim')
+        claimStub.onCall(0).rejects(new Error('Payment TX not found on the blockchain.'))
+        claimStub.onCall(1).resolves({ paymentTxid: BCH_FUNDING_TXID, claimTxid: 'retried-claim-txid' })
+        const log = sandbox.stub(console, 'log')
+        const warn = sandbox.stub(console, 'warn')
+        sandbox.stub(console, 'error')
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        assert.isTrue(result.success)
+        assert.equal(result.claimTxid, 'retried-claim-txid')
+
+        const failureLines = warn.getCalls()
+          .map(c => String(c.args[0]))
+          .filter(msg => msg.includes('[x402] pin claim attempt 1/3'))
+        assert.lengthOf(failureLines, 1, 'existing retry warn must still be emitted')
+        assert.include(failureLines[0], 'Retrying in 5000ms')
+        assert.match(failureLines[0], /duration=\d+ms/)
+
+        const successLines = log.getCalls()
+          .map(c => String(c.args[0]))
+          .filter(msg => msg.includes('[x402] pin claim attempt 2/3'))
+        assert.lengthOf(successLines, 1)
+        assert.match(successLines[0], /duration=\d+ms/)
+        assert.include(successLines[0], 'ok=true')
+        // Existing success log string kept intact.
+        assert.isTrue(log.getCalls().some(c =>
+          String(c.args[0]).includes(`[x402] pin claim succeeded on attempt 2/3 for paymentTxid ${BCH_FUNDING_TXID}`)
+        ))
+      })
+    })
   })
 
   describe('#_fetchFundingUtxos (consumer-api primary, fulcrum last resort)', () => {
@@ -2202,6 +2379,22 @@ describe('#ipfs-use-case', () => {
       assert.equal(sendStub.callCount, 1)
       assert.equal(uut._fetchFundingUtxos.callCount, 1)
       assert.isFalse(uut.sleep.called)
+    })
+
+    it('should log fetchMs/sendMs timing for a funding attempt', async () => {
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+      const log = sandbox.stub(console, 'log')
+
+      const txid = await uut._fundBchPayment(FUND_ARGS)
+
+      assert.equal(txid, FUNDING_TXID)
+      const line = log.getCalls()
+        .map(c => String(c.args[0]))
+        .find(msg => msg.includes('[x402] BCH funding timing'))
+      assert.isString(line, 'expected a BCH funding timing line')
+      assert.include(line, 'ok=true')
+      assert.match(line, /fetchMs=\d+/)
+      assert.match(line, /sendMs=\d+/)
     })
 
     it('should honor X402_FUND_RETRY_* env overrides', () => {
