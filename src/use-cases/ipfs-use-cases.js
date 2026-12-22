@@ -32,6 +32,20 @@ import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
 
+// Transient wallet errors thrown by minimal-slp-wallet BEFORE any transaction
+// is built or broadcast, when the wallet's UTXO store has no spendable BCH
+// UTXOs. Exact strings in minimal-slp-wallet 7.1.7:
+//   'UTXO list is empty'         send-bch.createTransaction/sendAllBch
+//   'BCH UTXO list is empty'     tokens.sendTokens (BCH input UTXOs)
+//   'Token UTXO list is empty'   tokens.sendTokens (token input UTXOs)
+//   'SLP UTXO list is empty'     tokens.burnTokens
+// With WALLET_INTERFACE=web2 the wallet filters every UTXO through the
+// psf-slp-indexer. Right after a top-up or claim confirms, the indexer can be
+// a block behind, so a UTXO is marked `isSlp: null` and excluded from
+// bchUtxos -> the send throws one of these errors. A fresh wallet.initialize()
+// re-fetches the UTXOs, so these errors are safe to retry.
+const TRANSIENT_UTXO_ERROR = /UTXO list is empty/i
+
 class IpfsUseCases {
   constructor (localConfig = {}) {
     // console.log('User localConfig: ', localConfig)
@@ -68,6 +82,8 @@ class IpfsUseCases {
     this._normalizeAddress = this._normalizeAddress.bind(this)
     this._fundBchPayment = this._fundBchPayment.bind(this)
     this._getClaimRetryConfig = this._getClaimRetryConfig.bind(this)
+    this._getFundRetryConfig = this._getFundRetryConfig.bind(this)
+    this._isTransientUtxoError = this._isTransientUtxoError.bind(this)
     this._claimRetryDelay = this._claimRetryDelay.bind(this)
     this._createPinClaimWithRetry = this._createPinClaimWithRetry.bind(this)
 
@@ -610,24 +626,104 @@ class IpfsUseCases {
   }
 
   // Broadcast the BCH payment that funds a pin claim, from the stager wallet.
+  //
+  // Retries only the transient "UTXO list is empty" condition (no spendable
+  // UTXOs because the psf-slp-indexer is a block behind the wallet's top-up).
+  // wallet.send() throws that error before any transaction is built or
+  // broadcast, so retrying can not double-spend. Each attempt calls
+  // wallet.initialize() again to re-fetch the UTXOs from the indexer. Every
+  // other error (insufficient balance, etc.) is thrown immediately.
   async _fundBchPayment (inObj = {}) {
     const { address, satsRequired } = inObj
 
     const wallet = this.adapters.wallet.bchWallet
-    if (typeof wallet.initialize === 'function') {
-      await wallet.initialize()
-    }
-
     if (typeof wallet.send !== 'function') {
       throw new Error('The BCH wallet does not implement send(). Can not fund the pin claim.')
     }
 
-    const paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
-    if (!paymentTxid) {
-      throw new Error('Failed to broadcast the BCH payment for the pin claim.')
+    const cfg = this._getFundRetryConfig()
+    let lastError
+
+    for (let attempt = 1; attempt <= cfg.attempts; attempt++) {
+      try {
+        // Re-fetch the UTXO set on every attempt (the SLP indexer may have
+        // caught up since the previous attempt).
+        if (typeof wallet.initialize === 'function') {
+          await wallet.initialize()
+        }
+
+        const paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
+        if (!paymentTxid) {
+          throw new Error('Failed to broadcast the BCH payment for the pin claim.')
+        }
+
+        if (attempt > 1) {
+          console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (SLP indexer caught up).`)
+        }
+        return paymentTxid
+      } catch (err) {
+        lastError = err
+
+        // Only the pre-broadcast empty-UTXO condition is transient.
+        if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) break
+
+        const delayMs = this._claimRetryDelay(attempt, cfg)
+        console.warn(
+          `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
+          `${String(err.message || err).replace(/\.$/, '')}. ` +
+          `The SLP indexer is likely a block behind; re-fetching UTXOs in ${delayMs}ms.`
+        )
+        await this.sleep(delayMs)
+      }
     }
 
-    return paymentTxid
+    // Surface the original error (insufficient balance, exhausted retries, ...).
+    throw lastError
+  }
+
+  // True only for the transient pre-broadcast empty-UTXO errors.
+  _isTransientUtxoError (err) {
+    const message = String(err?.message || err || '')
+    return TRANSIENT_UTXO_ERROR.test(message)
+  }
+
+  // Retry configuration for funding the pin claim from the stager wallet.
+  // Retries happen only on the transient "UTXO list is empty" error. Env
+  // overrides:
+  //   X402_FUND_RETRY_ATTEMPTS      (default 4 attempts = 1 try + 3 retries)
+  //   X402_FUND_RETRY_BASE_DELAY_MS (default 5000)
+  //   X402_FUND_RETRY_MULTIPLIER    (default 3 -> 5s, 15s, 45s)
+  //   X402_FUND_RETRY_MAX_DELAY_MS  (default 60000)
+  //   X402_FUND_RETRY_DELAYS_MS     (optional explicit CSV, e.g. '5000,15000,45000')
+  _getFundRetryConfig () {
+    const x = this.config?.x402 || {}
+    const parseNum = (value) => {
+      if (value === undefined || value === null || value === '') return undefined
+      const parsed = Number(value)
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+    }
+
+    const attemptsRaw = parseNum(process.env.X402_FUND_RETRY_ATTEMPTS) ??
+      parseNum(x.fundRetryAttempts) ?? 4
+    const attempts = Math.max(1, Math.floor(attemptsRaw))
+    const baseDelayMs = parseNum(process.env.X402_FUND_RETRY_BASE_DELAY_MS) ??
+      parseNum(x.fundRetryBaseDelayMs) ?? 5000
+    const multiplier = parseNum(process.env.X402_FUND_RETRY_MULTIPLIER) ??
+      parseNum(x.fundRetryMultiplier) ?? 3
+    const maxDelayMs = parseNum(process.env.X402_FUND_RETRY_MAX_DELAY_MS) ??
+      parseNum(x.fundRetryMaxDelayMs) ?? 60000
+
+    let delaysMs = null
+    const rawDelays = (process.env.X402_FUND_RETRY_DELAYS_MS || '').trim()
+    if (rawDelays) {
+      const parsed = rawDelays
+        .split(',')
+        .map(part => parseNum(part.trim()))
+        .filter(val => val !== undefined)
+      if (parsed.length > 0) delaysMs = parsed
+    }
+
+    return { attempts, baseDelayMs, multiplier, maxDelayMs, delaysMs }
   }
 
   // Retry configuration for the broadcast -> claim handoff. Env overrides:
@@ -669,6 +765,7 @@ class IpfsUseCases {
 
   // Delay before the next attempt (attempt is the 1-based attempt that just
   // failed). Exponential backoff capped at maxDelayMs, or explicit CSV delays.
+  // Shared by the pin-claim retry and the BCH funding retry.
   _claimRetryDelay (attempt, cfg) {
     if (cfg.delaysMs && cfg.delaysMs.length > 0) {
       const idx = Math.min(attempt - 1, cfg.delaysMs.length - 1)

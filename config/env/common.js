@@ -189,6 +189,17 @@ const x402Defaults = {
   claimRetryMultiplier: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MULTIPLIER, 3),
   claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000),
 
+  // Bounded retry of the BCH wallet funding call (wallet.initialize() +
+  // wallet.send()) when minimal-slp-wallet throws the transient pre-broadcast
+  // "UTXO list is empty" error because the psf-slp-indexer is a block behind
+  // the freshly confirmed top-up. Defaults: 4 attempts (1 try + 3 retries)
+  // with 5s / 15s / 45s backoff between attempts. Other errors are never
+  // retried.
+  fundRetryAttempts: parsePositiveNumber(process.env.X402_FUND_RETRY_ATTEMPTS, 4),
+  fundRetryBaseDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_BASE_DELAY_MS, 5000),
+  fundRetryMultiplier: parsePositiveNumber(process.env.X402_FUND_RETRY_MULTIPLIER, 3),
+  fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 60000),
+
   // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
   // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet
   // constructor option `fee` (advancedOptions.fee), which it stores as
