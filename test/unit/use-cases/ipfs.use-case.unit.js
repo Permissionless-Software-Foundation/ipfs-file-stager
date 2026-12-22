@@ -4,6 +4,9 @@ Unit tests for the use-cases/ipfs-use-case.js  business logic library.
 */
 
 // Public npm libraries
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
 import { assert } from 'chai'
 import sinon from 'sinon'
 import { CID as Cid } from 'multiformats/cid'
@@ -243,6 +246,156 @@ describe('#ipfs-use-case', () => {
       assert.isTrue(result)
       assert.isTrue(spy.called)
       assert.equal(uut.cids.length, 0, 'CID should be deleted even on ipfs rm error')
+    })
+  })
+
+  describe('#staged size persistence', () => {
+    let tmpDir
+    let sizesFile
+
+    beforeEach(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipfs-file-stager-sizes-'))
+      sizesFile = path.join(tmpDir, 'data', 'staged-sizes.json')
+    })
+
+    afterEach(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    })
+
+    it('persists the CID -> size map on upload and loads it on a fresh instance', async () => {
+      const persisted = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      sandbox.stub(persisted.fs, 'createReadStream').returns('content')
+      sandbox.stub(persisted.adapters.ipfs.ipfs.fs, 'addFile').resolves('bafybeitestcidone')
+
+      const result = await persisted.upload({
+        file: { originalFilename: 'big.bin', size: 5000000, filepath: 'big.bin' }
+      })
+      assert.equal(result.success, true)
+
+      const raw = JSON.parse(fs.readFileSync(sizesFile, 'utf8'))
+      assert.equal(raw.bafybeitestcidone.size, 5000000)
+      assert.isNumber(raw.bafybeitestcidone.ts)
+
+      const reloaded = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      assert.equal(reloaded.cidSizes.get('bafybeitestcidone'), 5000000)
+    })
+
+    it('serves stat() from the persisted size after a restart', async () => {
+      const first = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      sandbox.stub(first.fs, 'createReadStream').returns('content')
+      sandbox.stub(first.adapters.ipfs.ipfs.fs, 'addFile').resolves('bafybeitestcidtwo')
+      await first.upload({
+        file: { originalFilename: 'big.bin', size: 123456, filepath: 'big.bin' }
+      })
+
+      sandbox.restore()
+      sandbox = sinon.createSandbox()
+
+      const restarted = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      const fsStat = sandbox.stub(restarted.adapters.ipfs.ipfs.fs, 'stat').rejects(new Error('block unreachable'))
+
+      const result = await restarted.stat({ cid: 'bafybeitestcidtwo' })
+
+      assert.equal(result.cid, 'bafybeitestcidtwo')
+      assert.equal(result.fileSize, 123456)
+      assert.isFalse(fsStat.called, 'stat() must use the persisted size')
+    })
+
+    it('starts empty without throwing when the file is missing', () => {
+      const uut2 = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      assert.equal(uut2.cidSizes.size, 0)
+    })
+
+    it('starts empty and warns when the file is corrupt', () => {
+      fs.mkdirSync(path.dirname(sizesFile), { recursive: true })
+      fs.writeFileSync(sizesFile, '{ not valid json', 'utf8')
+      const warn = sandbox.stub(console, 'warn')
+
+      const uut2 = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+
+      assert.equal(uut2.cidSizes.size, 0)
+      assert.isTrue(warn.called)
+    })
+
+    it('prunes entries older than 7 days on load', () => {
+      const now = Date.now()
+      const old = now - 8 * 24 * 60 * 60 * 1000
+      fs.mkdirSync(path.dirname(sizesFile), { recursive: true })
+      fs.writeFileSync(sizesFile, JSON.stringify({
+        bafyold: { size: 100, ts: old },
+        bafyfresh: { size: 200, ts: now - 1000 }
+      }), 'utf8')
+
+      const uut2 = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+
+      assert.isFalse(uut2.cidSizes.has('bafyold'))
+      assert.equal(uut2.cidSizes.get('bafyfresh'), 200)
+    })
+
+    it('prunes entries older than 7 days on save', async () => {
+      let clock = 1000000000000
+      const uut2 = new IpfsUseCase({
+        adapters,
+        stagedSizesFile: sizesFile,
+        nowFn: () => clock
+      })
+      sandbox.stub(uut2.fs, 'createReadStream').returns('content')
+      const addFile = sandbox.stub(uut2.adapters.ipfs.ipfs.fs, 'addFile')
+      addFile.resolves('bafycidold')
+      await uut2.upload({
+        file: { originalFilename: 'old.bin', size: 100, filepath: 'old.bin' }
+      })
+
+      clock += 8 * 24 * 60 * 60 * 1000
+      addFile.resolves('bafycidnew')
+      await uut2.upload({
+        file: { originalFilename: 'new.bin', size: 200, filepath: 'new.bin' }
+      })
+
+      const raw = JSON.parse(fs.readFileSync(sizesFile, 'utf8'))
+      assert.isUndefined(raw.bafycidold)
+      assert.equal(raw.bafycidnew.size, 200)
+    })
+
+    it('removes the persisted entry when clearStagedFiles() purges a CID', async () => {
+      const first = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      sandbox.stub(first.fs, 'createReadStream').returns('content')
+      sandbox.stub(first.adapters.ipfs.ipfs.fs, 'addFile').resolves('bafypurged')
+      await first.upload({
+        file: { originalFilename: 'old.bin', size: 500, filepath: 'old.bin' }
+      })
+
+      sandbox.stub(first.adapters.ipfs.ipfs.fs, 'rm').resolves()
+      first.cids[0].timestamp = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      await first.clearStagedFiles()
+
+      const reloaded = new IpfsUseCase({ adapters, stagedSizesFile: sizesFile })
+      assert.equal(reloaded.cidSizes.has('bafypurged'), false)
+    })
+
+    it('still uploads when the sizes file can not be written', async () => {
+      // A path whose parent is a regular file can not be created/written.
+      const blocker = path.join(tmpDir, 'blocker')
+      fs.writeFileSync(blocker, 'not a directory')
+      const unwritable = path.join(blocker, 'staged-sizes.json')
+      const errStub = sandbox.stub(console, 'error')
+
+      const uut2 = new IpfsUseCase({ adapters, stagedSizesFile: unwritable })
+      sandbox.stub(uut2.fs, 'createReadStream').returns('content')
+      sandbox.stub(uut2.adapters.ipfs.ipfs.fs, 'addFile').resolves('bafywritefail')
+
+      const result = await uut2.upload({
+        file: { originalFilename: 'ok.bin', size: 777, filepath: 'ok.bin' }
+      })
+
+      assert.equal(result.success, true)
+      assert.equal(result.cid, 'bafywritefail')
+      assert.equal(uut2.cidSizes.get('bafywritefail'), 777)
+      assert.isTrue(errStub.called, 'persistence failure should be logged')
+    })
+
+    it('keeps unit-test use-cases in-memory by default', () => {
+      assert.isNull(uut.cidSizesFile)
     })
   })
 
