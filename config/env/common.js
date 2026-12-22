@@ -90,6 +90,18 @@ function parsePositiveNumberList (value, defaultValue) {
   return parsed.length > 0 ? parsed : defaultValue
 }
 
+// Parse a CSV list of URLs (e.g. 'https://a.example/,https://b.example/').
+// Entries are trimmed and trailing slashes stripped. Returns the default array
+// when the value is unset, blank, or contains no usable entries.
+function parseUrlList (value, defaultValue) {
+  if (value === undefined || value === null || !String(value).trim()) return defaultValue
+  const parsed = String(value)
+    .split(',')
+    .map(part => part.trim().replace(/\/+$/, ''))
+    .filter(part => part.length > 0)
+  return parsed.length > 0 ? parsed : defaultValue
+}
+
 function toV2Caip2Network (raw) {
   const s = String(raw ?? '').trim()
   if (!s) return 'eip155:8453'
@@ -218,10 +230,21 @@ const x402Defaults = {
   fundRetryMultiplier: parsePositiveNumber(process.env.X402_FUND_RETRY_MULTIPLIER, 3),
   fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 180000),
 
+  // Ordered list of consumer-api base URLs used as the PRIMARY source for the
+  // stager wallet's spendable UTXOs when funding a pin claim
+  // (POST {base}/bch/utxos with { address }). Overridable via the CSV env var
+  // X402_UTXO_CONSUMER_URLS. free-bch is flaky from some vantages, so it is
+  // paired with cashstack.tokentiger.com, which serves the identical API.
+  utxoConsumerUrls: parseUrlList(
+    process.env.X402_UTXO_CONSUMER_URLS,
+    ['https://free-bch.fullstack.cash/', 'https://cashstack.tokentiger.com/']
+  ),
+
   // Base URL of the bch-api (fulcrum) instance used to fetch the stager
   // wallet's spendable UTXOs directly when funding a pin claim. The fulcrum
-  // endpoint (GET {bchApiUrl}/fulcrum/utxos/<address>) is fast and reliable;
-  // the free-bch consumer-api /bch/utxos route is only a fallback.
+  // endpoint (GET {bchApiUrl}/fulcrum/utxos/<address>) is the LAST RESORT only:
+  // bch.fullstack.cash has aggressive rate limits, so the consumer-api sources
+  // above (utxoConsumerUrls) are tried first.
   bchApiUrl: (process.env.X402_BCH_API_URL || 'https://bch.fullstack.cash/v6')
     .trim()
     .replace(/\/+$/, ''),

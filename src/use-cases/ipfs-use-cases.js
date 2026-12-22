@@ -51,8 +51,9 @@ const DEFAULT_CID_SIZES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 // re-fetches the UTXOs, so these errors are safe to retry.
 const TRANSIENT_UTXO_ERROR = /UTXO list is empty|UTXO fetch failed/i
 
-// Bounded timeout for each funding-UTXO source (fulcrum and the consumer-api
-// fallback). A hung endpoint must not stall the claim request forever.
+// Bounded timeout for each funding-UTXO source (the consumer-api sources and
+// the fulcrum last resort). A hung endpoint must not stall the claim request
+// forever.
 const UTXO_FETCH_TIMEOUT_MS = 15000
 
 class IpfsUseCases {
@@ -779,27 +780,33 @@ class IpfsUseCases {
     }
   }
 
-  // Fetch the stager wallet's spendable BCH UTXOs directly, instead of going
-  // through the free-bch consumer-api that minimal-slp-wallet's initialize()
-  // uses (that proxy is IPFS-coordinated, lags, and is currently down with
-  // HTTP 422 "No BCH Wallet Service provider available yet").
+  // Fetch the stager wallet's spendable BCH UTXOs for pin-claim funding,
+  // bypassing minimal-slp-wallet's initialize() (its consumer-api proxy is
+  // IPFS-coordinated, lags, and periodically 422s with "No BCH Wallet Service
+  // provider available yet").
   //
-  // Primary: bch-api's fulcrum endpoint
-  //   GET {bchApiUrl}/fulcrum/utxos/<address>
-  //   -> { success: true, utxos: [{ height, tx_hash, tx_pos, value }, ...] }
-  // Fast (~0.3s) and returns exactly the fields minimal-slp-wallet's send()
-  // needs (tx_hash, tx_pos, value). Note: the stager wallet holds no SLP
-  // tokens, and fulcrum does not report `isSlp`, so the primary path uses all
-  // the UTXOs it returns.
+  // Source order — consumer-api FIRST, fulcrum only as a LAST RESORT:
+  //  1..N. Consumer-api sources from config.x402.utxoConsumerUrls, in order:
+  //        POST {base}/bch/utxos with { address }
+  //        -> [ { bchUtxos: [ { height, tx_hash, tx_pos, value, isSlp }, ... ] } ]
+  //        (a non-array `data` carrying bchUtxos is also accepted). Each item is
+  //        tagged with `isSlp`; SLP token UTXOs (isSlp === true) are filtered
+  //        out. bch.fullstack.cash (fulcrum) has aggressive rate limits, so the
+  //        consumer-api is the intended primary source.
+  //  Last. Fulcrum via bch-api (rate-limited, last resort only):
+  //        GET {bchApiUrl}/fulcrum/utxos/<address>
+  //        -> { success: true, utxos: [{ height, tx_hash, tx_pos, value }, ...] }
+  //        Note: the stager wallet holds no SLP tokens, and fulcrum does not
+  //        report `isSlp`, so every UTXO it returns is used.
   //
-  // Fallback (when fulcrum throws, returns an unusable response, or returns an
-  // empty list): the consumer-api route POST {apiServer}bch/utxos with
-  // { address }. Its response is an array whose [0].bchUtxos holds the UTXO
-  // list, each item tagged with `isSlp`. Token UTXOs (isSlp === true) are
-  // filtered out.
+  // Each source in turn: a throw, an unusable response shape, or an empty list
+  // logs a warn naming the source and falls through to the next one. The first
+  // non-empty valid list is returned immediately (loudly logged when it was not
+  // the first/preferred source).
   //
-  // Throws 'UTXO fetch failed: ...' (a transient error) only when neither
-  // source yields a usable list.
+  // If every source fails, throws 'UTXO fetch failed: ...' (a transient error).
+  // If at least one source answered validly but all answers were empty, returns
+  // [] (the caller then throws the transient 'UTXO list is empty').
   async _fetchFundingUtxos (address) {
     if (!address || typeof address !== 'string') {
       throw new Error('UTXO fetch failed: address is required to fetch UTXOs.')
@@ -813,74 +820,122 @@ class IpfsUseCases {
       height: utxo?.height
     })
 
-    // 1. Primary: fulcrum via bch-api.
-    const apiBase = String(
+    // Ordered source list: consumer-api sources first (in list order), then
+    // fulcrum as the last resort.
+    const configuredConsumerUrls = this.config?.x402?.utxoConsumerUrls
+    const consumerUrls = (
+      Array.isArray(configuredConsumerUrls) && configuredConsumerUrls.length > 0
+        ? configuredConsumerUrls
+        : ['https://free-bch.fullstack.cash/', 'https://cashstack.tokentiger.com/']
+    )
+      .map(url => String(url).trim().replace(/\/+$/, ''))
+      .filter(url => url.length > 0)
+
+    const fulcrumBase = String(
       this.config?.x402?.bchApiUrl || 'https://bch.fullstack.cash/v6'
     ).replace(/\/+$/, '')
-    const fulcrumUrl = `${apiBase}/fulcrum/utxos/${address}`
 
-    let primaryErr
-    let primaryEmpty = false
-    try {
-      const response = await this.axios.get(fulcrumUrl, { timeout })
-      const data = response?.data
-      if (data?.success !== true || !Array.isArray(data.utxos)) {
-        primaryErr = new Error(
-          `fulcrum response was not usable (success=${data?.success}, ` +
-          `utxos is array=${Array.isArray(data?.utxos)})`
-        )
-      } else {
-        const utxos = data.utxos.map(normalize)
-        if (utxos.length > 0) return utxos
-        // Valid but empty: still give the fallback a chance (the consumer-api
-        // may see a UTXO fulcrum has not indexed yet).
-        primaryEmpty = true
+    const consumerSources = consumerUrls.map(base => {
+      const url = `${base}/bch/utxos`
+      return {
+        url,
+        kind: 'consumer',
+        fetch: async () => {
+          const response = await this.axios.post(url, { address }, { timeout })
+          const data = response?.data
+          const entry = Array.isArray(data) ? data[0] : data
+          if (!Array.isArray(entry?.bchUtxos)) {
+            throw new Error('response did not contain a bchUtxos array')
+          }
+          return entry.bchUtxos
+            .filter(utxo => utxo?.isSlp !== true)
+            .map(normalize)
+        }
       }
-    } catch (err) {
-      primaryErr = err
+    })
+
+    const fulcrumUrl = `${fulcrumBase}/fulcrum/utxos/${address}`
+    const sources = [
+      ...consumerSources,
+      {
+        url: fulcrumUrl,
+        kind: 'fulcrum',
+        fetch: async () => {
+          const response = await this.axios.get(fulcrumUrl, { timeout })
+          const data = response?.data
+          if (data?.success !== true || !Array.isArray(data.utxos)) {
+            throw new Error(
+              `response was not usable (success=${data?.success}, ` +
+              `utxos is array=${Array.isArray(data?.utxos)})`
+            )
+          }
+          // The stager wallet holds no SLP tokens and fulcrum does not report
+          // `isSlp`, so every UTXO it returns is used.
+          return data.utxos.map(normalize)
+        }
+      }
+    ]
+
+    const failures = []
+    let sawValidEmpty = false
+
+    for (let i = 0; i < sources.length; i++) {
+      const source = sources[i]
+
+      let utxos
+      try {
+        utxos = await source.fetch()
+      } catch (err) {
+        const msg = String(err?.message || err)
+        failures.push(`${source.url}: ${msg}`)
+        console.warn(`[x402] UTXO source ${source.url} failed: ${msg}`)
+        continue
+      }
+
+      if (!Array.isArray(utxos) || utxos.length === 0) {
+        // A valid but empty answer is not an error: the next source may already
+        // see a UTXO this one has not indexed yet.
+        sawValidEmpty = true
+        failures.push(`${source.url}: returned an empty list`)
+        console.warn(`[x402] UTXO source ${source.url} returned an empty list`)
+        continue
+      }
+
+      if (i > 0) {
+        // The preferred source(s) did not answer during a paid request: log it
+        // loudly so an operator sees the degraded path in the stager log.
+        if (source.kind === 'fulcrum') {
+          console.warn(
+            `[x402] UTXO last-resort source (fulcrum) answered with ${utxos.length} UTXO(s)` +
+            ` — all consumer sources failed: ${failures.join('; ')}`
+          )
+        } else {
+          console.warn(
+            `[x402] UTXO source fallback: ${source.url} returned ${utxos.length} UTXO(s); ` +
+            `earlier sources failed: ${failures.join('; ')}`
+          )
+        }
+      }
+
+      return utxos
     }
 
-    // 2. Fallback: consumer-api /bch/utxos.
-    const consumerBase = String(
-      this.config?.apiServer || 'https://free-bch.fullstack.cash/'
-    ).replace(/\/+$/, '') + '/'
-    const consumerUrl = `${consumerBase}bch/utxos`
-
-    try {
-      const response = await this.axios.post(consumerUrl, { address }, { timeout })
-      const data = response?.data
-      const entry = Array.isArray(data) ? data[0] : data
-      if (!Array.isArray(entry?.bchUtxos)) {
-        throw new Error('consumer-api response did not contain a bchUtxos array')
-      }
-      return entry.bchUtxos
-        .filter(utxo => utxo?.isSlp !== true)
-        .map(normalize)
-    } catch (fallbackErr) {
-      // The primary succeeded with an empty list: that is a valid answer (no
-      // spendable UTXOs yet), so return [] instead of masking it with an error.
-      if (primaryEmpty) {
-        console.warn(
-          '[x402] UTXO fallback failed after fulcrum returned an empty list: ' +
-          `${fallbackErr.message || fallbackErr}`
-        )
-        return []
-      }
-
-      const primaryMsg = String(primaryErr?.message || primaryErr || 'unknown primary error')
-      const fallbackMsg = String(fallbackErr?.message || fallbackErr || 'unknown fallback error')
-      throw new Error(
-        `UTXO fetch failed: fulcrum: ${primaryMsg}; consumer-api: ${fallbackMsg}`
-      )
+    if (sawValidEmpty) {
+      // At least one source answered validly with no spendable UTXOs: that is a
+      // valid answer (nothing to spend yet). The caller throws the transient
+      // 'UTXO list is empty' and retries on its schedule.
+      return []
     }
+
+    throw new Error(`UTXO fetch failed: ${failures.join('; ')}`)
   }
 
   // Broadcast the BCH payment that funds a pin claim, from the stager wallet.
   //
-  // Every attempt fetches a fresh UTXO set directly (fulcrum, with a
-  // consumer-api fallback) and injects it into the wallet's UTXO store before
-  // calling wallet.send(). wallet.initialize() is never called: it fetches via
-  // the (lagging / down) consumer-api and overwrites the store.
+  // Every attempt fetches a fresh UTXO set directly (consumer-api sources,
+  // with fulcrum as a last resort) and injects it into the wallet's UTXO store
+  // before calling wallet.send(). wallet.initialize() is never called: it
+  // fetches via the (lagging / down) consumer-api and overwrites the store.
   //
   // Retries only transient conditions: an empty UTXO list or a failed UTXO
   // fetch. wallet.send() throws the empty-UTXO error before any transaction is
