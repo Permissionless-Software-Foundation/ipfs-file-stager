@@ -92,6 +92,12 @@ The client needs no extra deps: the payment payload is built with the
 `@x402/core` + `@x402/evm` client scheme libs already in `package.json` (viem,
 used as the EVM signer, is resolved from `@x402/evm`'s own dependency tree).
 
+Note: some proxies/clients join duplicate headers (for example an nginx
+`add_header` that copies a header already forwarded from upstream, or fetch's
+`Headers.get` joining repeated values with a comma). If you ever see a
+`PAYMENT-REQUIRED` / `PAYMENT-RESPONSE` parse error, read the first value — the
+reference client's `getHeaderValue()` already does this.
+
 ## Requirements
 
 - node **^20.16.0**
