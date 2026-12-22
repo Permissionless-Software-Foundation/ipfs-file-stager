@@ -813,13 +813,26 @@ class IpfsUseCases {
       } catch (err) {
         lastError = err
 
+        const reason = String(err.message || err).replace(/\.$/, '')
+
         // Only the pre-broadcast empty-UTXO condition is transient.
-        if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) break
+        if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) {
+          // Log the final outcome too, so a 422 carries its error text in the log
+          // (attempt 4 used to fail silently after the 3 retry warnings).
+          console.warn(
+            `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
+            `${reason}` +
+            (attempt >= cfg.attempts
+              ? ' (attempts exhausted — giving up)'
+              : ' (non-transient — not retrying)')
+          )
+          break
+        }
 
         const delayMs = this._claimRetryDelay(attempt, cfg)
         console.warn(
           `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
-          `${String(err.message || err).replace(/\.$/, '')}. ` +
+          `${reason}. ` +
           `The SLP indexer is likely a block behind; re-fetching UTXOs in ${delayMs}ms.`
         )
         await this.sleep(delayMs)

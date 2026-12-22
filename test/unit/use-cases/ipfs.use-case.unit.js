@@ -1656,6 +1656,26 @@ describe('#ipfs-use-case', () => {
       assert.equal(uut.sleep.thirdCall.args[0], 45000)
     })
 
+    it('should log the final failed attempt so a 422 carries its error text', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+        .rejects(new Error('UTXO list is empty'))
+      const warn = sandbox.stub(console, 'warn')
+
+      try {
+        await uut._fundBchPayment(FUND_ARGS)
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'UTXO list is empty')
+      }
+
+      assert.equal(sendStub.callCount, 4)
+      assert.equal(warn.callCount, 4)
+      const last = warn.lastCall.args[0]
+      assert.include(last, 'attempt 4/4')
+      assert.include(last, 'UTXO list is empty')
+      assert.include(last, 'attempts exhausted')
+    })
+
     it('should make a single attempt when the send succeeds by default', async () => {
       const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
 
