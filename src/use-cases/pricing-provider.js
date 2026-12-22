@@ -7,7 +7,7 @@
   value is ever hardcoded here.
 
   Converts the council sats quote into USDC for x402 (Base) using a spot-rate
-  oracle + configurable buffer, with a minimum charge floor. Both the sats/MB
+  price-API conversion + configurable buffer, with a minimum charge floor. Both the sats/MB
   rate and the spot rate are cached with a short TTL so a route's DynamicPrice
   function does not hammer the upstreams on every request.
 
@@ -26,7 +26,7 @@ const DUST_FLOOR_SATS = 546
 const USDC_DECIMALS = 6
 const USDC_SCALE = 10 ** USDC_DECIMALS
 
-// Accept a numeric, string, or a handful of common oracle response shapes.
+// Accept a numeric, string, or a handful of common price-API response shapes.
 export function parseSpotRateUsdPerBch (data) {
   const candidates = [
     data,
@@ -142,7 +142,7 @@ export class PricingProvider {
     return { address, satsPerMb }
   }
 
-  // BCH/USD spot rate from the configured oracle endpoint, cached with a TTL.
+  // BCH/USD spot rate from the configured price API source, cached with a TTL.
   async getSpotRateUsdPerBch () {
     const now = this.nowFn()
     if (this.spotCache && this.spotCache.expiresAt > now) {
@@ -163,7 +163,7 @@ export class PricingProvider {
 
     const rate = parseSpotRateUsdPerBch(response.data)
     if (!rate) {
-      throw new Error(`The spot-rate oracle at ${url} did not return a usable BCH/USD rate.`)
+      throw new Error(`The spot-rate price API at ${url} did not return a usable BCH/USD rate.`)
     }
 
     const ttlMs = this._ttlSeconds('spotCacheTtlSeconds', 60) * 1000

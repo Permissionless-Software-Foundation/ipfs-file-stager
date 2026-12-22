@@ -16,7 +16,8 @@ import {
   getFacilitatorConnectionOptions,
   getFacilitatorConfig,
   facilitatorRequiresAuth,
-  assertEvmPayTo
+  assertEvmPayTo,
+  resolveUsdcEip712Extra
 } from '../../../src/config/x402.js'
 
 const GOOD = '0x' + 'a'.repeat(40)
@@ -154,6 +155,49 @@ describe('#x402 buildX402Routes / manifest / getX402AgentAuthPricing / createAut
     assert.equal(receivedBytes, 1500000)
     assert.equal(result.amount, '15000')
     assert.equal(result.asset, '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
+  })
+
+  it('dynamicPrice includes the EIP-712 domain in extra so EIP-3009 clients can sign', async () => {
+    const pricingProvider = {
+      async priceRequestBytes () {
+        return { usdcAtomic: '15000', usdc: 0.015 }
+      }
+    }
+    config.x402 = { ...origX402, network: 'eip155:8453', usdcAssetAddress: '' }
+    const priceFn = buildDynamicPrice({ pricingProvider, network: 'eip155:8453' })
+    const mainnet = await priceFn(makeContext({ sizeInMb: 1 }))
+    assert.deepEqual(mainnet.extra, { name: 'USD Coin', version: '2' })
+
+    config.x402 = { ...origX402, network: 'eip155:84532', usdcAssetAddress: '' }
+    const sepFn = buildDynamicPrice({ pricingProvider, network: 'eip155:84532' })
+    const sepolia = await sepFn(makeContext({ sizeInMb: 1 }))
+    assert.deepEqual(sepolia.extra, { name: 'USDC', version: '2' })
+  })
+
+  it('resolveUsdcEip712Extra matches the asset contract, then the network, else {}', () => {
+    assert.deepEqual(
+      resolveUsdcEip712Extra('eip155:8453', '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'),
+      { name: 'USD Coin', version: '2' }
+    )
+    assert.deepEqual(
+      resolveUsdcEip712Extra('eip155:8453', '0x036CbD53842c5426634e7929541eC2318f3dCF7e'),
+      { name: 'USDC', version: '2' }
+    )
+    assert.deepEqual(resolveUsdcEip712Extra('eip155:84532', ''), { name: 'USDC', version: '2' })
+    assert.deepEqual(resolveUsdcEip712Extra('eip155:99999', ''), {})
+  })
+
+  it('getX402WellKnownManifest carries the EIP-712 domain in accepts.extra', () => {
+    config.x402 = {
+      ...origX402,
+      network: 'eip155:8453',
+      usdcPayToAddress: GOOD_ALT,
+      minChargeUsdc: 0.01,
+      facilitatorUrl: 'https://facilitator.test/x402',
+      usdcAssetAddress: ''
+    }
+    const accepts = getX402WellKnownManifest('/ipfs').resources[0].accepts[0]
+    assert.deepEqual(accepts.extra, { name: 'USD Coin', version: '2' })
   })
 
   it('dynamicPrice accepts the fileSizeInMegabytes alias and a missing body (0 bytes)', async () => {

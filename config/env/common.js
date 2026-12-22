@@ -143,10 +143,11 @@ const x402Defaults = {
   // derived from apiPrefix: 'POST {apiPrefix}/generatePinClaim'.
   routePattern: (process.env.X402_ROUTE_PATTERN || '').trim(),
 
-  // BCH/USD spot-rate oracle. Coinbase's public spot endpoint is the default;
-  // any endpoint returning a JSON spot price is accepted (see PricingProvider).
+  // BCH/USD spot rate for price-API conversion. Defaults to the bch.fullstack.cash
+  // price API (GET /v6/price/bchusd -> { usd }); repointable via env to any
+  // endpoint returning a parseable JSON rate (CoinGecko, Coinbase, etc.).
   spotRateUrl: (
-    process.env.X402_SPOT_RATE_URL || 'https://api.coinbase.com/v2/prices/BCH-USD/spot'
+    process.env.X402_SPOT_RATE_URL || 'https://bch.fullstack.cash/v6/price/bchusd'
   ).trim(),
   // Multiplier applied to the spot conversion (covers drift + swap friction).
   spotBuffer: parsePositiveNumber(process.env.X402_SPOT_BUFFER, 1.1),

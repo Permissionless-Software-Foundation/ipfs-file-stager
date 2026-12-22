@@ -113,21 +113,24 @@ describe('#config/env/common x402 env parsing', () => {
     delete process.env.API_PREFIX
     const defaults = await load('pricing-defaults')
     assert.equal(defaults.x402.usdcPayToAddress, '')
-    assert.include(defaults.x402.spotRateUrl, 'BCH-USD')
+    assert.equal(
+      defaults.x402.spotRateUrl,
+      'https://bch.fullstack.cash/v6/price/bchusd'
+    )
     assert.equal(defaults.x402.spotBuffer, 1.1)
     assert.equal(defaults.x402.minChargeUsdc, 0.01)
     assert.equal(defaults.x402.routePattern, '')
     assert.equal(defaults.apiPrefix, '/ipfs')
 
     process.env.X402_USDC_PAYTO_ADDRESS = ' 0x' + '1'.repeat(40) + ' '
-    process.env.X402_SPOT_RATE_URL = 'https://oracle.example/spot'
+    process.env.X402_SPOT_RATE_URL = 'https://price-api.example/spot'
     process.env.X402_SPOT_BUFFER = '1.25'
     process.env.X402_MIN_CHARGE_USDC = '0.05'
     process.env.X402_ROUTE_PATTERN = 'POST /ipfs/generatePinClaim'
     process.env.API_PREFIX = '/ipfs'
     const custom = await load('pricing-custom')
     assert.equal(custom.x402.usdcPayToAddress, '0x' + '1'.repeat(40))
-    assert.equal(custom.x402.spotRateUrl, 'https://oracle.example/spot')
+    assert.equal(custom.x402.spotRateUrl, 'https://price-api.example/spot')
     assert.equal(custom.x402.spotBuffer, 1.25)
     assert.equal(custom.x402.minChargeUsdc, 0.05)
     assert.equal(custom.x402.routePattern, 'POST /ipfs/generatePinClaim')

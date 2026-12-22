@@ -19,15 +19,17 @@ export PORT=5040
 
 # x402 (USDC on Base) payments. Disabled by default.
 # The 402 price is dynamic: council sats/MB (from the pin-service) x
-# ceil(bytes/1MB), converted to USDC at the spot oracle rate with a buffer,
+# ceil(bytes/1MB), converted to USDC at the spot rate (price-API conversion) with a buffer,
 # floored at X402_MIN_CHARGE_USDC.
 #export X402_ENABLED=true
 # Network in CAIP-2 format: 'eip155:8453' (Base mainnet) or 'eip155:84532' (Base Sepolia)
 #export X402_NETWORK=eip155:8453
 # Dedicated USDC collection address (payTo) on Base
 #export X402_USDC_PAYTO_ADDRESS=YOUR_USDC_PAYTO_ADDRESS_HERE
-# BCH/USD spot-rate oracle + buffer + minimum charge (USDC)
-#export X402_SPOT_RATE_URL=https://api.coinbase.com/v2/prices/BCH-USD/spot
+# BCH/USD price-API conversion + buffer + minimum charge (USDC). Default is
+# https://bch.fullstack.cash/v6/price/bchusd; repointable to any endpoint
+# returning a parseable JSON rate (CoinGecko, Coinbase, etc.).
+#export X402_SPOT_RATE_URL=https://bch.fullstack.cash/v6/price/bchusd
 #export X402_SPOT_BUFFER=1.1
 #export X402_MIN_CHARGE_USDC=0.01
 # Facilitators: PRIMARY_FACILITATOR (cdp|dexter|payai) + ACTIVE_FACILITATORS (CSV)

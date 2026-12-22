@@ -31,8 +31,8 @@ Set `X402_ENABLED=true` to protect `POST /ipfs/generatePinClaim` with the
 [@x402](https://github.com/coinbase/x402) v2 payment middleware and publish the
 `/.well-known/x402` discovery manifest. Pricing is **dynamic** (never a flat
 constant): council `satsPerMb` from the pin-service × `ceil(bytes/1MB)`, floored
-at the min-charge constant, converted to USDC at a BCH/USD spot-rate oracle
-with a buffer. After the facilitator verifies (and settles) the x402 payment,
+at the min-charge constant, converted to USDC at the BCH/USD spot rate
+(price-API conversion) with a buffer. After the facilitator verifies (and settles) the x402 payment,
 the amount is validated against the size-based quote and the stager funds the
 BCH pin claim itself through `psffpp.createPinClaimBCH()`.
 
@@ -40,7 +40,9 @@ Environment variables (documented in `example-run-dev.sh`):
 
 - `X402_ENABLED` / `X402_BAZAAR_ENABLED` / `X402_NETWORK`
 - `X402_USDC_PAYTO_ADDRESS` (dedicated USDC collection address)
-- `X402_SPOT_RATE_URL`, `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
+- `X402_SPOT_RATE_URL` (BCH/USD price-API conversion source; defaults to
+  `https://bch.fullstack.cash/v6/price/bchusd`, repointable to any endpoint
+  returning a parseable JSON rate), `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
 - `PRIMARY_FACILITATOR`, `ACTIVE_FACILITATORS` (cdp / dexter / payai)
 - `FACILITATOR_KEY_ID`, `FACILITATOR_SECRET_KEY` (Coinbase CDP JWT auth only)
 - Facilitator hardening: `X402_VERIFY_TIMEOUT_MS` (10s), `X402_SETTLE_TIMEOUT_MS`
@@ -57,6 +59,38 @@ Environment variables (documented in `example-run-dev.sh`):
   `X402_CLAIM_RETRY_BASE_DELAY_MS` (5000), `X402_CLAIM_RETRY_MULTIPLIER` (3),
   `X402_CLAIM_RETRY_MAX_DELAY_MS`, or explicit `X402_CLAIM_RETRY_DELAYS_MS`
   CSV. Only the claim is retried; the broadcast is never repeated.
+
+#### x402 payments (client example + canary)
+
+- [examples/x402-pin-client.mjs](./examples/x402-pin-client.mjs) — the reference
+  x402 client (fetch wrapper, the agent template): GET `/.well-known/x402`, POST
+  `/ipfs/generatePinClaim` unpaid -> read the 402 PaymentRequired payload (v2
+  `PAYMENT-REQUIRED` header) -> sign the USDC EIP-3009 authorization -> retry
+  with `PAYMENT-SIGNATURE` -> print the settlement + claim receipt
+  (`paymentTxid`, `claimTxid`). Config via env only:
+
+  ```bash
+  export STAGER_URL=https://file-stage.fullstack.cash   # deployed stager
+  export EVM_PRIVATE_KEY=0x...        # paying wallet key (X402_WALLET_KEY alias); env only, never commit
+  export BASE_RPC_URL=https://mainnet.base.org   # optional (Permit2/EIP-2612 only)
+  export X402_NETWORK=eip155:8453                # optional (eip155:84532 for Base Sepolia)
+  export X402_DEMO_CID=bafy... X402_DEMO_FILENAME=test.txt   # staged file for the demo
+  ```
+
+  Dev/test deploys use the existing credentials provided via env; rotate all
+  keys before production and never commit key values to the repo.
+
+- [scripts/canary-x402-pin.mjs](./scripts/canary-x402-pin.mjs) — e2e canary for
+  a **deployed** stager (`npm run canary:x402`). Same flow, plus assertions
+  (manifest parses, 402 accept has amount > 0 / payTo / EIP-712 domain, retry
+  returns 200 with `PAYMENT-RESPONSE`), a receipts block for #team, and exit
+  code 0/1. It uploads its own tiny test file unless `CANARY_CID` +
+  `CANARY_FILENAME` are set. ⚠ It spends real USDC + sats; use Base Sepolia
+  (`X402_NETWORK=eip155:84532`) against a test deployment.
+
+The client needs no extra deps: the payment payload is built with the
+`@x402/core` + `@x402/evm` client scheme libs already in `package.json` (viem,
+used as the EVM signer, is resolved from `@x402/evm`'s own dependency tree).
 
 ## Requirements
 

@@ -25,6 +25,36 @@ const USDC_ASSETS = {
   'eip155:84532': '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
 }
 
+// EIP-712 domain parameters for the canonical Base USDC contracts. The
+// @x402/evm exact scheme REQUIRES `extra.name` + `extra.version` in the 402
+// payment requirements: the client signs an EIP-3009
+// transferWithAuthorization with this domain, and the facilitator verifies the
+// signature against the same values. Without them a client can not build a
+// valid payment payload (and the facilitator rejects with
+// `missing_eip712_domain`).
+const USDC_EIP712_DOMAINS = {
+  'eip155:8453': { name: 'USD Coin', version: '2' },
+  'eip155:84532': { name: 'USDC', version: '2' }
+}
+
+const USDC_EIP712_BY_ASSET = {
+  '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': { name: 'USD Coin', version: '2' },
+  '0x036cbd53842c5426634e7929541ec2318f3dcf7e': { name: 'USDC', version: '2' }
+}
+
+// Resolve the EIP-712 domain (name/version) for a USDC asset on a network.
+// Matches the asset contract first, then the network default. Returns {} when
+// nothing is known, so callers can fail closed.
+export function resolveUsdcEip712Extra (network, asset) {
+  if (asset) {
+    const byAsset = USDC_EIP712_BY_ASSET[String(asset).toLowerCase()]
+    if (byAsset) return { ...byAsset }
+  }
+  const byNetwork = USDC_EIP712_DOMAINS[network]
+  if (byNetwork) return { ...byNetwork }
+  return {}
+}
+
 const FACILITATORS = {
   cdp: {
     name: 'Coinbase CDP',
@@ -111,8 +141,8 @@ export function extractSizeInMbFromContext (context) {
 
 // Build a DynamicPrice function (HTTPRequestContext => AssetAmount).
 // price = council satsPerMb x ceil(bytes/1MB), floored at the min-charge
-// constant, converted to USDC at the spot oracle rate with the configured
-// buffer. Returns an explicit AssetAmount so the USDC amount is exact.
+// constant, converted to USDC at the spot rate (price-API conversion) with
+// the configured buffer. Returns an explicit AssetAmount so the USDC amount is exact.
 export function buildDynamicPrice (opts = {}) {
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
   const network = opts.network || config.x402?.network
@@ -121,10 +151,14 @@ export function buildDynamicPrice (opts = {}) {
     const sizeInMb = extractSizeInMbFromContext(context)
     const fileSizeBytes = sizeInMb > 0 ? Math.ceil(sizeInMb * 1e6) : 0
     const quote = await pricingProvider.priceRequestBytes(fileSizeBytes)
+    const asset = resolveUsdcAsset(network)
 
     return {
       amount: quote.usdcAtomic,
-      asset: resolveUsdcAsset(network)
+      asset,
+      // EIP-712 domain params, so the client can sign the EIP-3009
+      // transferWithAuthorization and the facilitator can verify it.
+      extra: resolveUsdcEip712Extra(network, asset)
     }
   }
 }
@@ -277,6 +311,15 @@ export function getX402WellKnownManifest (apiPrefix) {
   const payTo = getX402PayTo()
   const minChargeUsdc = config.x402?.minChargeUsdc
 
+  let eip712Extra = {}
+  try {
+    eip712Extra = resolveUsdcEip712Extra(network, resolveUsdcAsset(network))
+  } catch {
+    // Manifest generation must not fail on an unknown custom asset; the 402
+    // quote (buildDynamicPrice) still carries the extra when it is known.
+    eip712Extra = {}
+  }
+
   return {
     x402Version: 2,
     network,
@@ -302,7 +345,7 @@ export function getX402WellKnownManifest (apiPrefix) {
             maxTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
             description: `${DEFAULT_DESCRIPTION} (dynamic council pricing in USDC on Base, min ${minChargeUsdc} USDC)`,
             mimeType: 'application/json',
-            extra: {}
+            extra: eip712Extra
           }
         ]
       }
