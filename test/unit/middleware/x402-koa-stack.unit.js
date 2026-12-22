@@ -73,7 +73,42 @@ describe('#applyX402KoaStack', () => {
       facilitatorClient: makeFakeFacilitatorClient(),
       pricingProvider: fakePricingProvider
     })
-    assert.equal(useCalls.length, 2, 'should register bridge + koaConnect middleware')
+    assert.equal(useCalls.length, 3, 'should register pin-dedupe pre-check + bridge + koaConnect middleware')
+    // Let the eager facilitator initialize() settle before the test ends.
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+
+  it('mounts the pin-dedupe pre-check before the x402 payment middleware', async () => {
+    const useCalls = []
+    const app = { use: (fn) => useCalls.push(fn) }
+    const pinned = {
+      alreadyPinned: true,
+      cid: 'bafy',
+      claimTxid: 'cc'.repeat(32),
+      proofOfBurnTxid: 'bb'.repeat(32),
+      dataPinned: true
+    }
+    applyX402KoaStack(app, {
+      config: { ...config, env: 'development' },
+      facilitatorClient: makeFakeFacilitatorClient(),
+      pricingProvider: fakePricingProvider,
+      getUseCases: () => ({
+        ipfs: { checkAlreadyPinned: async () => pinned }
+      })
+    })
+
+    assert.lengthOf(useCalls, 3)
+    const ctx = {
+      method: 'POST',
+      path: '/ipfs/generatePinClaim',
+      request: { body: { cid: 'bafy', filename: 'f.txt' } }
+    }
+    let nextCalled = false
+    await useCalls[0](ctx, async () => { nextCalled = true })
+
+    assert.isFalse(nextCalled, 'already-pinned CID must not reach the 402 middleware')
+    assert.equal(ctx.status, 200)
+    assert.deepEqual(ctx.body, pinned)
     // Let the eager facilitator initialize() settle before the test ends.
     await new Promise(resolve => setTimeout(resolve, 10))
   })

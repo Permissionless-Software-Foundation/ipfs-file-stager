@@ -567,6 +567,109 @@ describe('#ipfs-use-case', () => {
     })
   })
 
+  describe('#_getPinRecord + #checkAlreadyPinned', () => {
+    const CLAIM_TXID = 'ab'.repeat(32)
+    const pinnedRecord = {
+      cid: CID,
+      claimTxid: CLAIM_TXID,
+      proofOfBurnTxid: PAYMENT_TXID,
+      dataPinned: true,
+      validClaim: true
+    }
+
+    it('should read the pin record from the pin-service pin-status endpoint', async () => {
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({ data: pinnedRecord })
+
+      const result = await uut._getPinRecord(CID)
+
+      assert.deepEqual(result, pinnedRecord)
+      assert.isTrue(getStub.calledOnce)
+      assert.equal(getStub.firstCall.args[0], `https://pin.example.com/ipfs/pin-status/${CID}`)
+    })
+
+    it('should return null when the pin-service reports no record (404)', async () => {
+      const err = new Error('Request failed with status code 404')
+      err.response = { status: 404 }
+      sandbox.stub(uut.axios, 'get').rejects(err)
+
+      const result = await uut._getPinRecord(CID)
+
+      assert.isNull(result)
+    })
+
+    it('should fail open (null) when the pin-status lookup errors', async () => {
+      sandbox.stub(uut.axios, 'get').rejects(new Error('ECONNREFUSED'))
+
+      const result = await uut._getPinRecord(CID)
+
+      assert.isNull(result)
+    })
+
+    it('should return null when pinServiceUrl is not configured', async () => {
+      const orig = uut.config.pinServiceUrl
+      uut.config.pinServiceUrl = ''
+      try {
+        const result = await uut._getPinRecord(CID)
+        assert.isNull(result)
+      } finally {
+        uut.config.pinServiceUrl = orig
+      }
+    })
+
+    it('should report alreadyPinned for a pinned record with both txids', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves(pinnedRecord)
+
+      const result = await uut.checkAlreadyPinned({ cid: CID })
+
+      assert.deepEqual(result, {
+        alreadyPinned: true,
+        cid: CID,
+        claimTxid: CLAIM_TXID,
+        proofOfBurnTxid: PAYMENT_TXID,
+        dataPinned: true
+      })
+    })
+
+    it('should return null when there is no pin record', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves(null)
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should return null for a rejected claim (validClaim false)', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves({ ...pinnedRecord, validClaim: false })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should return null when the claim is unvalidated (validClaim null/absent)', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves({ ...pinnedRecord, validClaim: null })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      uut._getPinRecord.resolves({ ...pinnedRecord, validClaim: undefined })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should return null when the data is not pinned yet', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves({ ...pinnedRecord, dataPinned: false })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should return null when either txid is missing', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves({ ...pinnedRecord, claimTxid: '' })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      uut._getPinRecord.resolves({ ...pinnedRecord, proofOfBurnTxid: undefined })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should return null when the record belongs to a different CID', async () => {
+      sandbox.stub(uut, '_getPinRecord').resolves({ ...pinnedRecord, cid: 'bafyother' })
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+
+    it('should fail open (null) if the lookup throws', async () => {
+      sandbox.stub(uut, '_getPinRecord').rejects(new Error('boom'))
+      assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+    })
+  })
+
   describe('#generatePinClaim (x402 -> BCH pin claim wiring)', () => {
     const PAY_TO = '0x' + 'a'.repeat(40)
     const PAYER = '0x' + 'b'.repeat(40)
@@ -601,6 +704,8 @@ describe('#ipfs-use-case', () => {
       sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
       sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(500)
+      // Default: no existing pin record for this CID (fresh-CID paid path).
+      sandbox.stub(uut, '_getPinRecord').resolves(null)
       // Keep retry backoff instantaneous in tests unless a test overrides it.
       uut.sleep = async () => {}
       sandbox.stub(uut, 'sleep').callsFake(async () => {})
@@ -608,6 +713,86 @@ describe('#ipfs-use-case', () => {
 
     afterEach(() => {
       uut.config.x402 = origX402
+    })
+
+    it('should return alreadyPinned (200) for an already-claimed CID without charging or broadcasting', async () => {
+      const claimTxid = 'cc'.repeat(32)
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'x' })
+      uut._getPinRecord.resolves({
+        cid: CID,
+        claimTxid,
+        proofOfBurnTxid: PAYMENT_TXID,
+        dataPinned: true,
+        validClaim: true
+      })
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+      })
+
+      assert.deepEqual(result, {
+        alreadyPinned: true,
+        cid: CID,
+        claimTxid,
+        proofOfBurnTxid: PAYMENT_TXID,
+        dataPinned: true
+      })
+      assert.isFalse(sendStub.called, 'must not broadcast BCH for an already-pinned CID')
+      assert.isFalse(claimStub.called, 'must not create a second pin claim')
+      const records = await uut.settlementLedger.listRecords()
+      assert.lengthOf(records, 0, 'must not write to the settlement ledger')
+    })
+
+    it('should return alreadyPinned even when no x402 payment is presented', async () => {
+      const claimTxid = 'dd'.repeat(32)
+      uut._getPinRecord.resolves({
+        cid: CID,
+        claimTxid,
+        proofOfBurnTxid: PAYMENT_TXID,
+        dataPinned: true,
+        validClaim: true
+      })
+
+      const result = await uut.generatePinClaim({ cid: CID, filename: 'test.txt' })
+
+      assert.isTrue(result.alreadyPinned)
+      assert.equal(result.claimTxid, claimTxid)
+      assert.equal(result.proofOfBurnTxid, PAYMENT_TXID)
+    })
+
+    it('should fall through to the normal 402 path when the pin lookup fails', async () => {
+      uut._getPinRecord.rejects(new Error('pin-service unreachable'))
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+
+      try {
+        await uut.generatePinClaim({ cid: CID, filename: 'test.txt' })
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'x402 payment is required')
+      }
+
+      assert.isFalse(sendStub.called, 'lookup failure must not make the claim free')
+    })
+
+    it('should fall through to the normal paid flow when there is no pin record', async () => {
+      uut._getPinRecord.resolves(null)
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fresh-claim-txid' })
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+      })
+
+      assert.isTrue(result.success)
+      assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+      assert.equal(result.claimTxid, 'fresh-claim-txid')
+      assert.isTrue(sendStub.calledOnce)
     })
 
     it('should validate payment, fund the BCH claim, and proceed through createPinClaimBCH', async () => {

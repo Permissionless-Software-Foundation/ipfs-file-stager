@@ -13,7 +13,8 @@ describe('#config/env/common x402 env parsing', () => {
     'PRIMARY_FACILITATOR', 'ACTIVE_FACILITATORS', 'PAYAI_FACILITATOR_URL',
     'X402_USDC_PAYTO_ADDRESS', 'X402_USDC_ASSET', 'X402_SPOT_RATE_URL',
     'X402_SPOT_BUFFER', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
-    'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX'
+    'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX',
+    'X402_CLAIM_FEE_RATE'
   ]
   const saved = {}
 
@@ -144,6 +145,20 @@ describe('#config/env/common x402 env parsing', () => {
     assert.equal(c.x402.spotBuffer, 1.1)
     assert.equal(c.x402.minChargeUsdc, 0.01)
     assert.equal(c.x402.pricingCacheTtlSeconds, 60)
+  })
+
+  it('reads X402_CLAIM_FEE_RATE with a 2 sat/B default', async () => {
+    delete process.env.X402_CLAIM_FEE_RATE
+    const defaults = await load('fee-default')
+    assert.equal(defaults.x402.claimFeeRate, 2)
+
+    process.env.X402_CLAIM_FEE_RATE = '3.5'
+    const custom = await load('fee-custom')
+    assert.equal(custom.x402.claimFeeRate, 3.5)
+
+    process.env.X402_CLAIM_FEE_RATE = 'not-a-number'
+    const bad = await load('fee-bad')
+    assert.equal(bad.x402.claimFeeRate, 2)
   })
 })
 

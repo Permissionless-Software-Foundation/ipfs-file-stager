@@ -91,7 +91,13 @@ class Server {
         })
       )
       app.use(koaBody({ multipart: true }))
-      applyX402KoaStack(app, { config: this.config })
+      applyX402KoaStack(app, {
+        config: this.config,
+        // Lazy accessor: use-cases are initialized after the middleware stack
+        // is registered, but exist by the time any request is served. Used by
+        // the pin-claim dedupe pre-check mounted before the x402 402 gate.
+        getUseCases: () => this.controllers.useCases
+      })
       app.use(session())
       app.use(errorMiddleware())
       app.use(usageMiddleware())

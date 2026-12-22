@@ -187,7 +187,15 @@ const x402Defaults = {
   claimRetryAttempts: parsePositiveNumber(process.env.X402_CLAIM_RETRY_ATTEMPTS, 3),
   claimRetryBaseDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_BASE_DELAY_MS, 5000),
   claimRetryMultiplier: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MULTIPLIER, 3),
-  claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000)
+  claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000),
+
+  // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
+  // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet
+  // constructor option `fee` (advancedOptions.fee), which it stores as
+  // this.fee and passes to sendBch(). The library default is 1.2 sat/B, which
+  // left live claims unconfirmed for ~26 minutes; 2 sat/B confirms promptly
+  // without overpaying on a small (a few hundred byte) claim transaction.
+  claimFeeRate: parsePositiveNumber(process.env.X402_CLAIM_FEE_RATE, 2)
 }
 // END x402 CONFIGURATION
 

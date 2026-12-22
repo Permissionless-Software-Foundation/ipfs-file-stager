@@ -55,6 +55,15 @@ class Wallet {
         advancedConfig.restURL = this.config.apiServer
       }
 
+      // minimal-slp-wallet's send() takes no fee argument: the sat/B rate is
+      // the constructor option `fee` (advancedOptions.fee), stored as this.fee
+      // and handed to sendBch(). Pass the configured x402 claim fee rate (default
+      // 2 sat/B) so pin-claim funding does not use the 1.2 sat/B library default.
+      const claimFeeRate = this.config?.x402?.claimFeeRate
+      if (!advancedConfig.fee && Number.isFinite(claimFeeRate) && claimFeeRate > 0) {
+        advancedConfig.fee = claimFeeRate
+      }
+
       // console.log('advancedConfig setting when creating wallet: ', advancedConfig)
 
       // Instantiate minimal-slp-wallet.
