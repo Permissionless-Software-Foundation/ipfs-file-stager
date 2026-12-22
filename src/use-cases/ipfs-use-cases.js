@@ -99,6 +99,7 @@ class IpfsUseCases {
     this._normalizeAddress = this._normalizeAddress.bind(this)
     this._fundBchPayment = this._fundBchPayment.bind(this)
     this._fetchFundingUtxos = this._fetchFundingUtxos.bind(this)
+    this._withFundingLock = this._withFundingLock.bind(this)
     this._getClaimRetryConfig = this._getClaimRetryConfig.bind(this)
     this._getFundRetryConfig = this._getFundRetryConfig.bind(this)
     this._isTransientUtxoError = this._isTransientUtxoError.bind(this)
@@ -137,6 +138,8 @@ class IpfsUseCases {
     this.cids = []
     // Short-lived cache of NON-EMPTY funding-UTXO snapshots, keyed by address.
     this.utxoCache = new Map()
+    // Per-address promise-chain mutex for the funding step (concurrent claims).
+    this.fundingLocks = new Map()
     // Upload-time CID -> byte size. Files uploaded through this process have a
     // known size, so stat() does not need the staged IPFS block to still be
     // reachable (a stat() timeout used to yield a 409/504 on the paid path).
@@ -982,6 +985,35 @@ class IpfsUseCases {
       throw new Error('The BCH wallet does not implement send(). Can not fund the pin claim.')
     }
 
+    // Serialize funding per wallet address: two claims arriving together must
+    // not read the same UTXO snapshot and build conflicting transactions (the
+    // second would fail with already-spent inputs). The wait is at most one
+    // funding cycle (a few seconds).
+    return this._withFundingLock(address, () =>
+      this._fundBchPaymentLocked({ address, satsRequired, wallet })
+    )
+  }
+
+  // Simple promise-chain mutex, keyed by wallet address.
+  async _withFundingLock (address, fn) {
+    if (!this.fundingLocks) this.fundingLocks = new Map()
+    const key = String(address || 'default')
+    const prev = this.fundingLocks.get(key) || Promise.resolve()
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    const queued = prev.then(() => gate)
+    this.fundingLocks.set(key, queued)
+
+    await prev.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.fundingLocks.get(key) === queued) this.fundingLocks.delete(key)
+    }
+  }
+
+  async _fundBchPaymentLocked ({ address, satsRequired, wallet }) {
     const cfg = this._getFundRetryConfig()
     let lastError
 
@@ -994,6 +1026,10 @@ class IpfsUseCases {
           throw new Error('UTXO list is empty')
         }
 
+        // Consume the short-lived snapshot at build time: a second claim must
+        // not reuse UTXOs this one is about to spend.
+        if (this.utxoCache) this.utxoCache.delete(address)
+
         wallet.utxos = wallet.utxos || {}
         wallet.utxos.utxoStore = {
           ...(wallet.utxos.utxoStore || {}),
@@ -1005,8 +1041,7 @@ class IpfsUseCases {
           throw new Error('Failed to broadcast the BCH payment for the pin claim.')
         }
 
-        // Those UTXOs are now spent: drop the short-lived snapshot so the next
-        // claim fetches a fresh set.
+        // Those UTXOs are now spent: keep the cache clear for the next claim.
         if (this.utxoCache) this.utxoCache.delete(address)
 
         if (attempt > 1) {

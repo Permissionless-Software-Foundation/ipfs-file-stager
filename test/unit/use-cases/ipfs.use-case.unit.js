@@ -1969,6 +1969,55 @@ describe('#ipfs-use-case', () => {
       )
     })
 
+    it('should drop the cached UTXO snapshot as soon as it is taken for the build', async () => {
+      let cacheHasAtSend
+      uut.utxoCache.set(FUND_ARGS.address, {
+        utxos: FUNDING_UTXOS.map(u => ({ ...u })),
+        ts: Date.now()
+      })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').callsFake(async () => {
+        cacheHasAtSend = uut.utxoCache.has(FUND_ARGS.address)
+        return FUNDING_TXID
+      })
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.isFalse(cacheHasAtSend, 'the snapshot must be dropped before send()')
+    })
+
+    it('should serialize concurrent funding calls for the same address', async () => {
+      const events = []
+      uut._fetchFundingUtxos.callsFake(async () => {
+        events.push('fetch')
+        return FUNDING_UTXOS.map(u => ({ ...u }))
+      })
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
+      sendStub.onCall(0).callsFake(async () => {
+        events.push('send-1-start')
+        await new Promise(resolve => setTimeout(resolve, 30))
+        events.push('send-1-end')
+        return FUNDING_TXID
+      })
+      sendStub.onCall(1).callsFake(async () => {
+        events.push('send-2')
+        return FUNDING_TXID
+      })
+
+      const [txidA, txidB] = await Promise.all([
+        uut._fundBchPayment(FUND_ARGS),
+        uut._fundBchPayment(FUND_ARGS)
+      ])
+
+      assert.equal(txidA, FUNDING_TXID)
+      assert.equal(txidB, FUNDING_TXID)
+      assert.equal(sendStub.callCount, 2)
+      assert.isBelow(
+        events.indexOf('send-1-end'),
+        events.lastIndexOf('fetch'),
+        'the second claim must not fetch/build until the first funding cycle finishes'
+      )
+    })
+
     it('should retry after the transient "UTXO list is empty" error and re-fetch UTXOs', async () => {
       const fetchStub = uut._fetchFundingUtxos
       const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send')
