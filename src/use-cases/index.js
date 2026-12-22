@@ -8,6 +8,7 @@
 import UserUseCases from './user.js'
 import IpfsUseCases from './ipfs-use-cases.js'
 import { UsageUseCases } from './usage-use-cases.js'
+import { SettlementLedger } from './settlement-ledger.js'
 
 class UseCases {
   constructor (localConfig = {}) {
@@ -20,7 +21,15 @@ class UseCases {
 
     // console.log('use-cases/index.js localConfig: ', localConfig)
     this.user = new UserUseCases(localConfig)
-    this.ipfs = new IpfsUseCases(localConfig)
+
+    // Persisted x402 settlement ledger (replay protection + USDC-in/BCH-out
+    // audit trail). Shared with the IPFS use-cases.
+    this.settlementLedger = localConfig.settlementLedger || new SettlementLedger({
+      adapters: this.adapters,
+      config: localConfig.config
+    })
+
+    this.ipfs = new IpfsUseCases({ ...localConfig, settlementLedger: this.settlementLedger })
     this.usage = new UsageUseCases(localConfig)
   }
 
@@ -28,6 +37,9 @@ class UseCases {
   async start () {
     // Load the usage stats from the database
     await this.usage.loadUsage()
+
+    // Lazily prune expired x402 settlement ledger records (never throws).
+    await this.settlementLedger.pruneIfDue()
 
     console.log('Async Use Cases have been started.')
 
