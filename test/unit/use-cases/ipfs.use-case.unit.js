@@ -1533,6 +1533,152 @@ describe('#ipfs-use-case', () => {
         assert.isFalse(record.consumed)
       })
 
+      describe('idempotent retry: reuse a previously broadcast paymentTxid', () => {
+        const STORED_TXID = 'ee'.repeat(32)
+
+        // A funding tx from a previous attempt that pays the payout address.
+        const STORED_TX = {
+          txid: STORED_TXID,
+          vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }]
+        }
+
+        async function seedFailedRecord (nonce, paymentTxid) {
+          await uut.settlementLedger.markFailed({
+            reference: nonce,
+            paymentTxid,
+            error: new Error('nginx 504 after broadcast')
+          })
+        }
+
+        it('should reuse an on-chain stored paymentTxid and not fund again', async () => {
+          const nonce = '0x' + 'c'.repeat(64)
+          await seedFailedRecord(nonce, STORED_TXID)
+
+          const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+          const getTxStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([STORED_TX])
+          const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'reused-claim-txid' })
+          const logStub = sandbox.stub(console, 'log')
+
+          const result = await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+
+          assert.isTrue(result.success)
+          assert.equal(result.paymentTxid, STORED_TXID)
+          assert.equal(result.claimTxid, 'reused-claim-txid')
+          assert.isFalse(sendStub.called, 'must not broadcast a second BCH funding tx')
+          assert.isTrue(getTxStub.calledOnceWithExactly([STORED_TXID]))
+          assert.isTrue(claimStub.calledOnce)
+          assert.equal(claimStub.firstCall.args[0].paymentTxid, STORED_TXID)
+
+          // Loud log line so operators can grep reuse events.
+          const logged = logStub.args.map(args => args.join(' ')).join('\n')
+          assert.include(
+            logged,
+            `[x402] reusing previously broadcast funding paymentTxid=${STORED_TXID} for payment reference ${nonce} (retry after failed claim)`
+          )
+
+          const settled = await uut.settlementLedger.getRecord(nonce)
+          assert.equal(settled.status, 'settled')
+          assert.isTrue(settled.consumed)
+          assert.equal(settled.paymentTxid, STORED_TXID, 'the reused txid must be recorded on the settled record')
+          assert.equal(settled.claimTxid, 'reused-claim-txid')
+          assert.equal(settled.attempts, 2)
+        })
+
+        it('should fund fresh when the stored paymentTxid is not on chain', async () => {
+          const nonce = '0x' + 'd'.repeat(64)
+          await seedFailedRecord(nonce, STORED_TXID)
+
+          const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+          sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').rejects(new Error('not found'))
+          const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fresh-claim-txid' })
+          const warnStub = sandbox.stub(console, 'warn')
+
+          const result = await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+
+          assert.isTrue(result.success)
+          assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+          assert.isTrue(sendStub.calledOnce, 'a txid that is not on chain must be funded fresh')
+          assert.equal(claimStub.firstCall.args[0].paymentTxid, BCH_FUNDING_TXID)
+
+          const warned = warnStub.args.map(args => args.join(' ')).join('\n')
+          assert.include(warned, `[x402] stored paymentTxid=${STORED_TXID} not found on chain — funding fresh`)
+
+          const settled = await uut.settlementLedger.getRecord(nonce)
+          assert.equal(settled.status, 'settled')
+          assert.equal(settled.paymentTxid, BCH_FUNDING_TXID)
+        })
+
+        it('should fund fresh (existing behaviour) when there is no prior record', async () => {
+          const nonce = '0x' + 'e'.repeat(64)
+          const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+          const getTxStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData')
+          const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fresh-claim-txid' })
+
+          const result = await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+
+          assert.isTrue(result.success)
+          assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+          assert.isTrue(sendStub.calledOnce)
+          assert.isFalse(getTxStub.called, 'no on-chain lookup without a stored paymentTxid')
+          assert.equal(claimStub.firstCall.args[0].paymentTxid, BCH_FUNDING_TXID)
+        })
+
+        it('should fund fresh when the failed record has no paymentTxid', async () => {
+          const nonce = '0x' + 'f'.repeat(64)
+          await seedFailedRecord(nonce, null)
+
+          const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+          const getTxStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData')
+          const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fresh-claim-txid' })
+
+          const result = await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+
+          assert.isTrue(result.success)
+          assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+          assert.isTrue(sendStub.calledOnce)
+          assert.isFalse(getTxStub.called)
+          assert.equal(claimStub.firstCall.args[0].paymentTxid, BCH_FUNDING_TXID)
+        })
+
+        it('should still reuse an on-chain txid that does not pay the payout address (fail closed, never double-fund)', async () => {
+          const nonce = '0x' + '9'.repeat(63) + '8'
+          await seedFailedRecord(nonce, STORED_TXID)
+
+          const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+          sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([
+            { txid: STORED_TXID, vout: [{ value: 2000, scriptPubKey: { addresses: [OTHER_ADDRESS] } }] }
+          ])
+          const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'x' })
+
+          const result = await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+
+          assert.isTrue(result.success)
+          assert.equal(result.paymentTxid, STORED_TXID)
+          assert.isFalse(sendStub.called, 'an on-chain stored txid must never trigger a second broadcast')
+          assert.equal(claimStub.firstCall.args[0].paymentTxid, STORED_TXID)
+        })
+      })
+
       it('should honor X402_CLAIM_RETRY_* env overrides', () => {
         const keys = [
           'X402_CLAIM_RETRY_ATTEMPTS',
