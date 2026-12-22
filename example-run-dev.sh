@@ -60,5 +60,8 @@ export PORT=5040
 #export X402_CLAIM_RETRY_MAX_DELAY_MS=60000
 # Optional explicit backoff CSV (overrides base/multiplier), e.g. 5000,15000,45000
 #export X402_CLAIM_RETRY_DELAYS_MS=
+# Miner fee rate (sat/B) for the BCH transaction that funds each pin claim
+# (minimal-slp-wallet constructor `fee` option; library default is 1.2 sat/B).
+#export X402_CLAIM_FEE_RATE=2
 
 npm start

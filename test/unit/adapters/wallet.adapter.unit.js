@@ -127,6 +127,38 @@ describe('#wallet', () => {
       assert.property(result, 'walletInfo')
     })
 
+    it('should pass the configured x402 claim fee rate to the wallet constructor', async () => {
+      const instanceStub = sandbox.stub(uut, '_instanceWallet').resolves({
+        walletInfoPromise: Promise.resolve(),
+        walletInfo: { cashAddress: 'bitcoincash:qtest' }
+      })
+      const origX402 = uut.config.x402
+      uut.config.x402 = { ...origX402, claimFeeRate: 3 }
+      try {
+        await uut.instanceWalletWithoutInitialization({ mnemonic: 'test mnemonic' })
+      } finally {
+        uut.config.x402 = origX402
+      }
+
+      assert.equal(instanceStub.firstCall.args[1].fee, 3)
+    })
+
+    it('should not override an explicit advancedConfig fee', async () => {
+      const instanceStub = sandbox.stub(uut, '_instanceWallet').resolves({
+        walletInfoPromise: Promise.resolve(),
+        walletInfo: { cashAddress: 'bitcoincash:qtest' }
+      })
+      const origX402 = uut.config.x402
+      uut.config.x402 = { ...origX402, claimFeeRate: 3 }
+      try {
+        await uut.instanceWalletWithoutInitialization({ mnemonic: 'test mnemonic' }, { fee: 1.5 })
+      } finally {
+        uut.config.x402 = origX402
+      }
+
+      assert.equal(instanceStub.firstCall.args[1].fee, 1.5)
+    })
+
     it('should catch and throw an error', async () => {
       try {
         // Force an error

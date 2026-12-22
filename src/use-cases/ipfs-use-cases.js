@@ -55,6 +55,8 @@ class IpfsUseCases {
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
+    this.checkAlreadyPinned = this.checkAlreadyPinned.bind(this)
+    this._getPinRecord = this._getPinRecord.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
     this._getPinServiceQuote = this._getPinServiceQuote.bind(this)
     this._getPaymentTx = this._getPaymentTx.bind(this)
@@ -301,6 +303,79 @@ class IpfsUseCases {
     }
   }
 
+  // Look up the pin record for a CID via the pin-service's pin-status endpoint
+  // (GET {pinServiceUrl}/ipfs/pin-status/:cid), which is the same lookup the
+  // pin-service's own GET /ipfs/pin-status/:cid route uses (Pins.find({ cid })).
+  //
+  // Fail-open: an unreachable pin-service, a 404 (no record) or any malformed
+  // response returns null so the caller falls through to the existing paid
+  // flow. A lookup failure must never make a pin claim free.
+  async _getPinRecord (cid) {
+    if (!cid || typeof cid !== 'string') return null
+    if (!this.config.pinServiceUrl) return null
+
+    const base = String(this.config.pinServiceUrl).replace(/\/+$/, '')
+    const url = `${base}/ipfs/pin-status/${encodeURIComponent(cid)}`
+
+    try {
+      const response = await this.axios.get(url, { timeout: 5000 })
+      const data = response?.data
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+      return data
+    } catch (err) {
+      const status = err?.response?.status
+      // 404 = no pin record for this CID (the ordinary fresh-CID case).
+      if (status !== 404) {
+        console.error(`[x402] pin-status lookup failed for ${cid}: ${err.message || err}`)
+      }
+      return null
+    }
+  }
+
+  // Determine whether a CID already has a valid pin claim, using the same
+  // semantics as the pin-service pin-status: pinned = dataPinned true AND
+  // validClaim true. Additionally require the claim + payment txids that
+  // evidence the claim (claimTxid AND proofOfBurnTxid). Anything ambiguous or
+  // incomplete returns null (fall through to the normal paid path) so this
+  // check can never hand out a free pin claim.
+  async checkAlreadyPinned (inObj = {}) {
+    const { cid } = inObj
+    if (!cid || typeof cid !== 'string') return null
+
+    let record
+    try {
+      record = await this._getPinRecord(cid)
+    } catch (err) {
+      // Defensive: _getPinRecord already fails open, but never let a lookup
+      // error turn into a free claim.
+      console.error(`[x402] already-pinned check failed for ${cid}: ${err.message || err}`)
+      return null
+    }
+
+    if (!record || typeof record !== 'object') return null
+    if (record.cid && record.cid !== cid) return null
+
+    const claimTxid = typeof record.claimTxid === 'string' ? record.claimTxid.trim() : ''
+    const proofOfBurnTxid = typeof record.proofOfBurnTxid === 'string'
+      ? record.proofOfBurnTxid.trim()
+      : ''
+
+    // A valid claim requires both txids, dataPinned: true and validClaim: true.
+    // validClaim false means a rejected claim; null/undefined means validation
+    // has not completed (pin-status reports 'pending').
+    if (!claimTxid || !proofOfBurnTxid) return null
+    if (record.dataPinned !== true) return null
+    if (record.validClaim !== true) return null
+
+    return {
+      alreadyPinned: true,
+      cid,
+      claimTxid,
+      proofOfBurnTxid,
+      dataPinned: true
+    }
+  }
+
   // Generate a Pin Claim for a file paid for over x402 (USDC on Base).
   //
   // The @x402/express middleware has already verified the client's
@@ -323,6 +398,18 @@ class IpfsUseCases {
       if (!cid || typeof cid !== 'string') {
         throw new Error('cid required to create a pin claim.')
       }
+
+      // Dedupe: a CID that already has a valid pin claim must never be charged
+      // again (and must never broadcast/settle a second time). Checked before
+      // the x402 payment requirement so an already-pinned CID returns 200 with
+      // the existing claim even when no payment header is present. The HTTP
+      // pre-check middleware also runs this check before the x402 402 gate.
+      const alreadyPinned = await this.checkAlreadyPinned({ cid })
+      if (alreadyPinned) {
+        console.log(`[x402] CID ${cid} already has a valid pin claim (${alreadyPinned.claimTxid}); returning alreadyPinned without charging.`)
+        return alreadyPinned
+      }
+
       if (!filename || typeof filename !== 'string') {
         throw new Error('filename required to create a pin claim.')
       }

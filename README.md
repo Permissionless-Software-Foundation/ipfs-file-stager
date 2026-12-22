@@ -59,6 +59,18 @@ Environment variables (documented in `example-run-dev.sh`):
   `X402_CLAIM_RETRY_BASE_DELAY_MS` (5000), `X402_CLAIM_RETRY_MULTIPLIER` (3),
   `X402_CLAIM_RETRY_MAX_DELAY_MS`, or explicit `X402_CLAIM_RETRY_DELAYS_MS`
   CSV. Only the claim is retried; the broadcast is never repeated.
+- BCH funding fee rate: `X402_CLAIM_FEE_RATE` (sat/B, default 2). Passed to
+  minimal-slp-wallet as the constructor `fee` option (its `send()` takes no
+  fee argument); the library default is 1.2 sat/B, which can leave claims
+  unconfirmed for a long time.
+- Duplicate pin-claim dedupe: before the x402 402 gate, the stager looks up the
+  CID at the pin-service (`GET {PIN_SERVICE_URL}/ipfs/pin-status/:cid`). If the
+  record is already a valid claim (`dataPinned: true`, `validClaim: true`,
+  `claimTxid` + `proofOfBurnTxid` present), `POST /ipfs/generatePinClaim`
+  returns **200** with `{ alreadyPinned: true, cid, claimTxid, proofOfBurnTxid,
+  dataPinned: true }` — no payment is requested/settled, no BCH is broadcast,
+  and no settlement ledger record is written. Lookup failures or ambiguous
+  records fall through to the normal paid flow (fail-open, never free).
 
 #### x402 payments (client example + canary)
 

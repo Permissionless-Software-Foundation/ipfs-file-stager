@@ -12,6 +12,7 @@ import { registerExactEvmScheme } from '@x402/evm/exact/server'
 import config from '../../config/index.js'
 import wlogger from '../adapters/wlogger.js'
 import { x402ExpressReqBridge } from './x402-req-bridge.js'
+import { createX402PinDedupeMiddleware } from './x402-pin-dedupe.js'
 import {
   buildX402Routes,
   getX402Settings,
@@ -36,6 +37,15 @@ export function applyX402KoaStack (app, opts = {}) {
     wlogger.info('x402 middleware disabled (X402_ENABLED not set)')
     return
   }
+
+  // Pin-claim dedupe guard: must run BEFORE the x402 payment middleware so an
+  // already-pinned CID gets a 200 (with its existing claim) and never reaches
+  // the 402 gate / facilitator verify+settle flow.
+  app.use(createX402PinDedupeMiddleware({
+    config: cfg,
+    apiPrefix: cfg.apiPrefix,
+    getUseCases: opts.getUseCases
+  }))
 
   app.use(x402ExpressReqBridge())
 
