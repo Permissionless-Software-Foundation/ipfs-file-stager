@@ -1601,6 +1601,7 @@ describe('#ipfs-use-case', () => {
         bchApiUrl: FULCRUM_BASE,
         utxoConsumerUrls: [FREE_BCH_BASE, TOKENTIGER_BASE]
       }
+      uut.utxoCache.clear()
     })
 
     afterEach(() => {
@@ -1693,7 +1694,8 @@ describe('#ipfs-use-case', () => {
       const fallbackLog = messages.find(m => m.includes('[x402] UTXO source fallback:'))
       assert.isString(fallbackLog, 'must log the consumer source fallback loudly')
       assert.include(fallbackLog, TOKENTIGER_URL)
-      assert.include(fallbackLog, 'returned 1 UTXO(s)')
+      assert.include(fallbackLog, 'answered 200 in')
+      assert.include(fallbackLog, 'with 1 UTXO(s)')
       assert.include(fallbackLog, 'earlier sources failed:')
       assert.include(fallbackLog, '422')
     })
@@ -1758,7 +1760,8 @@ describe('#ipfs-use-case', () => {
 
       const messages = warn.getCalls().map(c => String(c.args[0]))
       const lastResortLog = messages.find(m =>
-        m.includes('[x402] UTXO last-resort source (fulcrum) answered with 2 UTXO(s)')
+        m.includes('[x402] UTXO last-resort source (fulcrum) answered 200 in') &&
+        m.includes('with 2 UTXO(s)')
       )
       assert.isString(lastResortLog, 'must log the fulcrum last-resort hit loudly')
       assert.include(lastResortLog, 'all consumer sources failed:')
@@ -1872,8 +1875,48 @@ describe('#ipfs-use-case', () => {
       // Unset / empty config list falls back to the built-in consumer defaults.
       uut.config.x402.utxoConsumerUrls = undefined
       postStub.resetHistory()
+      uut.utxoCache.clear()
       await uut._fetchFundingUtxos(WALLET_ADDRESS)
       assert.equal(postStub.firstCall.args[0], 'https://free-bch.fullstack.cash/bch/utxos')
+    })
+
+    it('should serve a non-empty snapshot from the short-lived cache (no second fetch)', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 1, tx_hash: '88'.repeat(32), tx_pos: 0, value: 1000, isSlp: false }
+      ]))
+
+      const first = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      const second = await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.equal(postStub.callCount, 1, 'second call within the TTL must hit the cache')
+      assert.deepEqual(second, first)
+    })
+
+    it('should refetch once the cached snapshot is older than the TTL', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post').resolves(consumerResponse([
+        { height: 1, tx_hash: '99'.repeat(32), tx_pos: 0, value: 1000, isSlp: false }
+      ]))
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      // Age the cached entry past the 30s TTL.
+      const entry = uut.utxoCache.get(WALLET_ADDRESS)
+      entry.ts = entry.ts - 60000
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      assert.equal(postStub.callCount, 2)
+    })
+
+    it('should never cache an empty answer (retries must see fresh data)', async () => {
+      const postStub = sandbox.stub(uut.axios, 'post')
+      postStub.withArgs(FREE_BCH_URL).resolves(consumerResponse([]))
+      postStub.withArgs(TOKENTIGER_URL).resolves(consumerResponse([]))
+      sandbox.stub(uut.axios, 'get').resolves({ data: { success: true, utxos: [] } })
+
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+      await uut._fetchFundingUtxos(WALLET_ADDRESS)
+
+      assert.isFalse(uut.utxoCache.has(WALLET_ADDRESS))
+      assert.equal(postStub.callCount, 4)
     })
   })
 
@@ -1909,6 +1952,21 @@ describe('#ipfs-use-case', () => {
       assert.deepEqual(utxosAtSend, FUNDING_UTXOS)
       assert.isObject(storeAtSend)
       assert.isFalse(uut.sleep.called)
+    })
+
+    it('should drop the short-lived UTXO snapshot after a successful send', async () => {
+      uut.utxoCache.set(FUND_ARGS.address, {
+        utxos: FUNDING_UTXOS.map(u => ({ ...u })),
+        ts: Date.now()
+      })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(FUNDING_TXID)
+
+      await uut._fundBchPayment(FUND_ARGS)
+
+      assert.isFalse(
+        uut.utxoCache.has(FUND_ARGS.address),
+        'spent UTXOs must not stay in the cache'
+      )
     })
 
     it('should retry after the transient "UTXO list is empty" error and re-fetch UTXOs', async () => {

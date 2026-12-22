@@ -56,6 +56,13 @@ const TRANSIENT_UTXO_ERROR = /UTXO list is empty|UTXO fetch failed/i
 // forever.
 const UTXO_FETCH_TIMEOUT_MS = 15000
 
+// Short-lived cache for a NON-EMPTY UTXO snapshot per address. A claim only
+// needs one snapshot, so repeated fetches within the window (e.g. a retry)
+// reuse it instead of paying another ~4s consumer-api round trip. Empty lists
+// are never cached: transient-empty retries must see fresh data. The cache
+// entry is dropped after wallet.send() succeeds (those UTXOs are now spent).
+const UTXO_CACHE_TTL_MS = 30000
+
 class IpfsUseCases {
   constructor (localConfig = {}) {
     // console.log('User localConfig: ', localConfig)
@@ -128,6 +135,8 @@ class IpfsUseCases {
 
     // State
     this.cids = []
+    // Short-lived cache of NON-EMPTY funding-UTXO snapshots, keyed by address.
+    this.utxoCache = new Map()
     // Upload-time CID -> byte size. Files uploaded through this process have a
     // known size, so stat() does not need the staged IPFS block to still be
     // reachable (a stat() timeout used to yield a 409/504 on the paid path).
@@ -879,43 +888,67 @@ class IpfsUseCases {
     const failures = []
     let sawValidEmpty = false
 
+    // Serve a fresh, non-empty snapshot from the short-lived cache when we have
+    // one for this address (avoids a second ~4s consumer-api round trip within
+    // the same claim). Empty results are never cached: a retry must see fresh
+    // data. The entry is dropped once wallet.send() has spent the UTXOs.
+    const cacheTtlMs = Number(this.config?.x402?.utxoCacheTtlMs) > 0
+      ? Number(this.config.x402.utxoCacheTtlMs)
+      : UTXO_CACHE_TTL_MS
+    if (!this.utxoCache) this.utxoCache = new Map()
+    const cached = this.utxoCache.get(address)
+    if (cached && (this.nowFn() - cached.ts) < cacheTtlMs) {
+      return cached.utxos.map(u => ({ ...u }))
+    }
+
     for (let i = 0; i < sources.length; i++) {
       const source = sources[i]
+      const startedAt = Date.now()
 
       let utxos
       try {
         utxos = await source.fetch()
       } catch (err) {
         const msg = String(err?.message || err)
+        const elapsedMs = Date.now() - startedAt
         failures.push(`${source.url}: ${msg}`)
-        console.warn(`[x402] UTXO source ${source.url} failed: ${msg}`)
+        console.warn(`[x402] UTXO source ${source.url} failed after ${elapsedMs} ms: ${msg}`)
         continue
       }
+
+      const elapsedMs = Date.now() - startedAt
 
       if (!Array.isArray(utxos) || utxos.length === 0) {
         // A valid but empty answer is not an error: the next source may already
         // see a UTXO this one has not indexed yet.
         sawValidEmpty = true
         failures.push(`${source.url}: returned an empty list`)
-        console.warn(`[x402] UTXO source ${source.url} returned an empty list`)
+        console.warn(`[x402] UTXO source ${source.url} returned an empty list after ${elapsedMs} ms`)
         continue
       }
 
       if (i > 0) {
         // The preferred source(s) did not answer during a paid request: log it
-        // loudly so an operator sees the degraded path in the stager log.
+        // loudly so an operator sees the degraded path in the stager log. The
+        // response time is included: ~4000 ms = consumer-api, ~130 ms = fulcrum.
         if (source.kind === 'fulcrum') {
           console.warn(
-            `[x402] UTXO last-resort source (fulcrum) answered with ${utxos.length} UTXO(s)` +
-            ` — all consumer sources failed: ${failures.join('; ')}`
+            `[x402] UTXO last-resort source (fulcrum) answered 200 in ${elapsedMs} ms ` +
+            `with ${utxos.length} UTXO(s) — all consumer sources failed: ${failures.join('; ')}`
           )
         } else {
           console.warn(
-            `[x402] UTXO source fallback: ${source.url} returned ${utxos.length} UTXO(s); ` +
-            `earlier sources failed: ${failures.join('; ')}`
+            `[x402] UTXO source fallback: ${source.url} answered 200 in ${elapsedMs} ms ` +
+            `with ${utxos.length} UTXO(s); earlier sources failed: ${failures.join('; ')}`
           )
         }
       }
+
+      // Cache the non-empty snapshot for the short window (see UTXO_CACHE_TTL_MS).
+      this.utxoCache.set(address, {
+        utxos: utxos.map(u => ({ ...u })),
+        ts: this.nowFn()
+      })
 
       return utxos
     }
@@ -971,6 +1004,10 @@ class IpfsUseCases {
         if (!paymentTxid) {
           throw new Error('Failed to broadcast the BCH payment for the pin claim.')
         }
+
+        // Those UTXOs are now spent: drop the short-lived snapshot so the next
+        // claim fetches a fresh set.
+        if (this.utxoCache) this.utxoCache.delete(address)
 
         if (attempt > 1) {
           console.log(`[x402] BCH funding succeeded on attempt ${attempt}/${cfg.attempts} (UTXO fetch recovered).`)

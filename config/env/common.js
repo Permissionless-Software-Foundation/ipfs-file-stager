@@ -249,6 +249,12 @@ const x402Defaults = {
     .trim()
     .replace(/\/+$/, ''),
 
+  // Short-lived cache (ms) of a NON-EMPTY funding-UTXO snapshot per address, so
+  // a retry within the same claim does not pay another consumer-api round trip
+  // (~4 s). Empty answers are never cached, and the entry is dropped once
+  // wallet.send() has spent the UTXOs.
+  utxoCacheTtlMs: parsePositiveNumber(process.env.X402_UTXO_CACHE_TTL_MS, 30000),
+
   // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
   // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet
   // constructor option `fee` (advancedOptions.fee), which it stores as
