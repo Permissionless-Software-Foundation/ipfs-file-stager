@@ -1,5 +1,11 @@
 # Examples
 
+- `x402-pin-client.mjs` — reference x402 (USDC on Base) payment client for
+  `POST /ipfs/generatePinClaim`. Copy this file as the template for agents that
+  need to pay the stager. Run with `node examples/x402-pin-client.mjs`; config
+  is env-only (see the header comment and the "x402 payments" section of the
+  top-level README). The e2e canary lives at `scripts/canary-x402-pin.mjs`.
+
 Below are a series of JSON RPC calls that can be manually entered at chat.fullstack.cash to interact with the JSON RPC of this IPFS Service Provider.
 
 - `{"jsonrpc":"2.0","id":"555","method":"users","params":{ "endpoint": "createUser", "email": "test555@test.com", "name": "testy tester", "password": "password"}}`<br />
