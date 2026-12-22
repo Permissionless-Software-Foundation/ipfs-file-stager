@@ -11,6 +11,7 @@
 // Global npm libraries
 // import { exporter } from 'ipfs-unixfs-exporter'
 import fs from 'fs'
+import path from 'path'
 import axios from 'axios'
 import PSFFPP from 'psffpp'
 import { CID } from 'multiformats/cid'
@@ -31,6 +32,10 @@ import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
+
+// Uploaded CID -> size entries older than this are pruned on load/save, so the
+// persisted staged-sizes file can not grow without bound.
+const DEFAULT_CID_SIZES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 // Transient wallet errors thrown by minimal-slp-wallet BEFORE any transaction
 // is built or broadcast, when the wallet's UTXO store has no spendable BCH
@@ -86,6 +91,13 @@ class IpfsUseCases {
     this._isTransientUtxoError = this._isTransientUtxoError.bind(this)
     this._claimRetryDelay = this._claimRetryDelay.bind(this)
     this._createPinClaimWithRetry = this._createPinClaimWithRetry.bind(this)
+    this._resolveSizesFile = this._resolveSizesFile.bind(this)
+    this._loadSizes = this._loadSizes.bind(this)
+    this._recordCidSize = this._recordCidSize.bind(this)
+    this._pruneSizes = this._pruneSizes.bind(this)
+    this._serializeSizes = this._serializeSizes.bind(this)
+    this._persistSizes = this._persistSizes.bind(this)
+    this._writeSizesFile = this._writeSizesFile.bind(this)
 
     // Council pricing (sats/MB from the pin-service -> USDC at spot). Uses the
     // same pin-service quote path as getBchCost(), so there is one source of
@@ -113,7 +125,134 @@ class IpfsUseCases {
     // Upload-time CID -> byte size. Files uploaded through this process have a
     // known size, so stat() does not need the staged IPFS block to still be
     // reachable (a stat() timeout used to yield a 409/504 on the paid path).
+    // Persisted to this.cidSizesFile so the map survives restarts/redeploys.
     this.cidSizes = new Map()
+    this.cidSizeTimestamps = new Map()
+    this.cidSizesFile = this._resolveSizesFile(localConfig.stagedSizesFile)
+    this.cidSizesMaxAgeMs = localConfig.cidSizesMaxAgeMs || DEFAULT_CID_SIZES_MAX_AGE_MS
+    this.nowFn = localConfig.nowFn || (() => Date.now())
+    this._tmpCounter = 0
+    this._persistSizesChain = Promise.resolve()
+
+    // Load persisted sizes on construction. Never throws: a missing, corrupt,
+    // or unreadable file leaves the map empty.
+    if (this.cidSizesFile) this._loadSizes()
+  }
+
+  // Decide where (if anywhere) to persist the CID -> size map. An explicit
+  // constructor option wins; otherwise use config.stagedSizesFile. Unit tests
+  // run with config.env === 'test' and no injected path, so they stay
+  // in-memory and never touch the real filesystem.
+  _resolveSizesFile (injected) {
+    if (injected !== undefined) {
+      return injected ? String(injected) : null
+    }
+    if (process.env.SVC_ENV === 'test' || (this.config && this.config.env === 'test')) return null
+    const configured = this.config && this.config.stagedSizesFile
+    return configured ? String(configured) : null
+  }
+
+  // Load persisted { cid: { size, ts } } entries. Missing/corrupt files start
+  // empty and never crash startup.
+  _loadSizes () {
+    if (!this.cidSizesFile) return
+
+    let raw
+    try {
+      raw = this.fs.readFileSync(this.cidSizesFile, 'utf8')
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return
+      console.warn(`[staged-sizes] Could not read ${this.cidSizesFile}: ${err.message || err}`)
+      return
+    }
+
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch (err) {
+      console.warn(`[staged-sizes] Ignoring corrupt file ${this.cidSizesFile}: ${err.message || err}`)
+      return
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn(`[staged-sizes] Ignoring malformed file ${this.cidSizesFile}`)
+      return
+    }
+
+    const now = this.nowFn()
+    for (const [cid, entry] of Object.entries(parsed)) {
+      const size = typeof entry === 'number' ? entry : Number(entry && entry.size)
+      const ts = typeof entry === 'number' ? now : Number(entry && entry.ts)
+      if (!cid || !Number.isFinite(size) || size <= 0) continue
+      if (!Number.isFinite(ts)) continue
+      if (now - ts > this.cidSizesMaxAgeMs) continue
+
+      this.cidSizes.set(cid, size)
+      this.cidSizeTimestamps.set(cid, ts)
+    }
+  }
+
+  // Record a CID size in memory (and remember when it was recorded).
+  _recordCidSize (cid, size) {
+    this.cidSizes.set(cid, size)
+    this.cidSizeTimestamps.set(cid, this.nowFn())
+  }
+
+  // Drop entries older than the retention window. Returns the current time.
+  _pruneSizes () {
+    const now = this.nowFn()
+    for (const [cid, ts] of this.cidSizeTimestamps) {
+      if (!Number.isFinite(ts) || now - ts > this.cidSizesMaxAgeMs) {
+        this.cidSizes.delete(cid)
+        this.cidSizeTimestamps.delete(cid)
+      }
+    }
+    return now
+  }
+
+  // Build the JSON-serializable snapshot: { cid: { size, ts } }.
+  _serializeSizes () {
+    const now = this._pruneSizes()
+    const out = {}
+    for (const [cid, size] of this.cidSizes) {
+      const ts = this.cidSizeTimestamps.has(cid) ? this.cidSizeTimestamps.get(cid) : now
+      out[cid] = { size, ts }
+    }
+    return out
+  }
+
+  // Persist the CID -> size map. Writes are serialized so concurrent uploads
+  // can not interleave temp files or clobber a newer snapshot. Never rejects:
+  // persistence errors are logged and must not fail upload().
+  _persistSizes () {
+    if (!this.cidSizesFile) return Promise.resolve()
+
+    this._persistSizesChain = this._persistSizesChain
+      .then(() => this._writeSizesFile())
+      .catch(err => {
+        console.error(`[staged-sizes] Could not persist ${this.cidSizesFile}: ${err.message || err}`)
+      })
+
+    return this._persistSizesChain
+  }
+
+  // Atomic write: write a temp file next to the target, then rename it.
+  async _writeSizesFile () {
+    const data = JSON.stringify(this._serializeSizes(), null, 2)
+    const dir = path.dirname(this.cidSizesFile)
+    await this.fs.promises.mkdir(dir, { recursive: true })
+
+    this._tmpCounter += 1
+    const tmpFile = `${this.cidSizesFile}.${process.pid}.${this._tmpCounter}.tmp`
+    try {
+      await this.fs.promises.writeFile(tmpFile, data, 'utf8')
+      await this.fs.promises.rename(tmpFile, this.cidSizesFile)
+    } catch (err) {
+      try {
+        await this.fs.promises.unlink(tmpFile)
+      } catch (_) {}
+      throw err
+    }
   }
 
   // Recieve a file via HTTP. Add it to the IPFS node.
@@ -155,7 +294,8 @@ class IpfsUseCases {
       // x402 CID size resolver and the handler's underpayment check) can
       // resolve this CID's size without a live IPFS block lookup.
       if (Number.isFinite(Number(size)) && Number(size) > 0) {
-        this.cidSizes.set(cid, Number(size))
+        this._recordCidSize(cid, Number(size))
+        await this._persistSizes()
       }
 
       // Add the CID to the state.
@@ -230,6 +370,8 @@ class IpfsUseCases {
     const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000)
     const cidsToPurge = this.cids.filter(cid => new Date(cid.timestamp) < cutoff)
 
+    let removedSize = false
+
     for (let i = 0; i < cidsToPurge.length; i++) {
       const cid = cidsToPurge[i]
       console.log(`Purging CID ${cid.cid} from the system...`)
@@ -247,8 +389,15 @@ class IpfsUseCases {
         this.cids.splice(index, 1)
       }
       // The staged block is gone; drop the recorded upload size too.
-      if (this.cidSizes) this.cidSizes.delete(cid.cid)
+      if (this.cidSizes) {
+        this.cidSizeTimestamps.delete(cid.cid)
+        if (this.cidSizes.delete(cid.cid)) removedSize = true
+      }
     }
+
+    // Persist the removal so a restart does not resurrect purged entries.
+    if (removedSize) await this._persistSizes()
+
     return true
   }
 
@@ -664,13 +813,26 @@ class IpfsUseCases {
       } catch (err) {
         lastError = err
 
+        const reason = String(err.message || err).replace(/\.$/, '')
+
         // Only the pre-broadcast empty-UTXO condition is transient.
-        if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) break
+        if (!this._isTransientUtxoError(err) || attempt >= cfg.attempts) {
+          // Log the final outcome too, so a 422 carries its error text in the log
+          // (attempt 4 used to fail silently after the 3 retry warnings).
+          console.warn(
+            `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
+            `${reason}` +
+            (attempt >= cfg.attempts
+              ? ' (attempts exhausted — giving up)'
+              : ' (non-transient — not retrying)')
+          )
+          break
+        }
 
         const delayMs = this._claimRetryDelay(attempt, cfg)
         console.warn(
           `[x402] BCH funding attempt ${attempt}/${cfg.attempts} failed: ` +
-          `${String(err.message || err).replace(/\.$/, '')}. ` +
+          `${reason}. ` +
           `The SLP indexer is likely a block behind; re-fetching UTXOs in ${delayMs}ms.`
         )
         await this.sleep(delayMs)

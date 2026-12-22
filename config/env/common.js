@@ -322,6 +322,14 @@ export default {
   // The IPFS node is embedded via helia-coord. Ports for the embedded node are
   // set above.
 
+  // JSON file used to persist the uploaded CID -> file size map across
+  // restarts (so a CID staged before a redeploy stays quotable even after the
+  // staged block is gone). Defaults to <repo>/data/staged-sizes.json, which is
+  // gitignored. Override with STAGED_SIZES_FILE.
+  stagedSizesFile: process.env.STAGED_SIZES_FILE
+    ? process.env.STAGED_SIZES_FILE
+    : `${__dirname.toString()}/../../data/staged-sizes.json`,
+
   chatPubSubChan: 'psf-ipfs-chat-001',
 
   // Optional list of bootstrap peers, replacing helia-coord's hard-coded
