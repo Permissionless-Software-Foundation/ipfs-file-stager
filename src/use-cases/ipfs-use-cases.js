@@ -25,6 +25,7 @@ import {
 } from '../lib/x402/payment-header.js'
 import { getPaymentReference } from '../lib/x402/payment-reference.js'
 import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
+import { computeRequiredUsdcAtomic } from '../lib/x402/quote.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
@@ -436,12 +437,13 @@ class IpfsUseCases {
 
       // Payment -> price validation. The required USDC is the greater of the
       // size-based dynamic quote and the USDC equivalent of the sats the stager
-      // is about to spend on the BCH claim.
-      const sizeQuote = await this.pricingProvider.priceRequestBytes(fileSizeBytes)
-      const satsCover = await this.pricingProvider.usdcForSats(satsRequired)
-      const requiredUsdcAtomic = BigInt(sizeQuote.usdcAtomic) >= BigInt(satsCover.usdcAtomic)
-        ? String(sizeQuote.usdcAtomic)
-        : String(satsCover.usdcAtomic)
+      // is about to spend on the BCH claim. Shared with the 402 middleware so
+      // the quoted amount and the accepted amount always agree.
+      const { sizeQuote, requiredUsdcAtomic } = await computeRequiredUsdcAtomic({
+        pricingProvider: this.pricingProvider,
+        fileSizeBytes,
+        satsRequired
+      })
       const requiredUsdc = Number(requiredUsdcAtomic) / 1e6
 
       const paymentCheck = validatePaymentCoversQuote({

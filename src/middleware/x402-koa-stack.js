@@ -52,7 +52,12 @@ export function applyX402KoaStack (app, opts = {}) {
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config: cfg })
   const routes = buildX402Routes(cfg.apiPrefix, {
     pricingProvider,
-    routePattern: opts.routePattern
+    routePattern: opts.routePattern,
+    // Optional accessors so the 402 quote can resolve a CID's real size via
+    // IPFS stat() when the client does not declare sizeInMb.
+    stat: opts.stat,
+    getUseCases: opts.getUseCases,
+    requiredSatsBCH: opts.requiredSatsBCH
   })
 
   let facilitatorClient = opts.facilitatorClient
