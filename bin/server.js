@@ -95,7 +95,9 @@ class Server {
         config: this.config,
         // Lazy accessor: use-cases are initialized after the middleware stack
         // is registered, but exist by the time any request is served. Used by
-        // the pin-claim dedupe pre-check mounted before the x402 402 gate.
+        // the pin-claim dedupe pre-check mounted before the x402 402 gate, and
+        // the 402 DynamicPrice to resolve a CID's real size via ipfs.stat()
+        // when the client does not declare sizeInMb.
         getUseCases: () => this.controllers.useCases
       })
       app.use(session())

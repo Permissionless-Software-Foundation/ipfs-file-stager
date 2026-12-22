@@ -13,6 +13,7 @@
 import fs from 'fs'
 import axios from 'axios'
 import PSFFPP from 'psffpp'
+import { CID } from 'multiformats/cid'
 
 // Local libraries
 // import wlogger from '../adapters/wlogger.js'
@@ -25,6 +26,7 @@ import {
 } from '../lib/x402/payment-header.js'
 import { getPaymentReference } from '../lib/x402/payment-reference.js'
 import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
+import { computeRequiredUsdcAtomic } from '../lib/x402/quote.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
@@ -51,6 +53,7 @@ class IpfsUseCases {
     // Bind 'this' object to all class subfunctions.
     this.upload = this.upload.bind(this)
     this.stat = this.stat.bind(this)
+    this._toCid = this._toCid.bind(this)
     this.clearStagedFiles = this.clearStagedFiles.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
@@ -139,16 +142,29 @@ class IpfsUseCases {
     }
   }
 
+  // Normalize a CID that may arrive as a string (from an HTTP request or the
+  // cached this.cids list) into a multiformats CID object.
+  // @helia/unixfs stat() walks the DAG with inspectDag() for multi-block
+  // unixfs 'file' CIDs (files larger than one chunk, > ~1 MiB) and calls
+  // blockstore.has(cid). IdentityBlockstore.has() reads key.multihash.code, so
+  // a plain string CID throws: Cannot read properties of undefined
+  // (reading 'code'). Always hand fs.* a CID object.
+  _toCid (cid) {
+    if (typeof cid === 'string') return CID.parse(cid)
+    return cid
+  }
+
   // Get statistics on a CID.
   async stat (inObj = {}) {
     try {
       const { cid } = inObj
 
-      const stats = await this.adapters.ipfs.ipfs.fs.stat(cid)
+      const cidObj = this._toCid(cid)
+      const stats = await this.adapters.ipfs.ipfs.fs.stat(cidObj)
       // console.log('stats: ', stats)
 
       const outObj = {
-        cid: stats.cid,
+        cid: stats.cid ? stats.cid.toString() : cidObj.toString(),
         fileSize: Number(stats.fileSize)
       }
       console.log(`${JSON.stringify(outObj, null, 2)}`)
@@ -174,7 +190,7 @@ class IpfsUseCases {
       console.log(`Purging CID ${cid.cid} from the system...`)
 
       try {
-        await this.adapters.ipfs.ipfs.fs.rm(cid.cid)
+        await this.adapters.ipfs.ipfs.fs.rm(this._toCid(cid.cid))
         console.log(`Successfully deleted CID ${cid.cid} from the system.`)
       } catch (err) {
         console.error(`Error trying to delete CID ${cid.cid}: `, err)
@@ -436,12 +452,13 @@ class IpfsUseCases {
 
       // Payment -> price validation. The required USDC is the greater of the
       // size-based dynamic quote and the USDC equivalent of the sats the stager
-      // is about to spend on the BCH claim.
-      const sizeQuote = await this.pricingProvider.priceRequestBytes(fileSizeBytes)
-      const satsCover = await this.pricingProvider.usdcForSats(satsRequired)
-      const requiredUsdcAtomic = BigInt(sizeQuote.usdcAtomic) >= BigInt(satsCover.usdcAtomic)
-        ? String(sizeQuote.usdcAtomic)
-        : String(satsCover.usdcAtomic)
+      // is about to spend on the BCH claim. Shared with the 402 middleware so
+      // the quoted amount and the accepted amount always agree.
+      const { sizeQuote, requiredUsdcAtomic } = await computeRequiredUsdcAtomic({
+        pricingProvider: this.pricingProvider,
+        fileSizeBytes,
+        satsRequired
+      })
       const requiredUsdc = Number(requiredUsdcAtomic) / 1e6
 
       const paymentCheck = validatePaymentCoversQuote({

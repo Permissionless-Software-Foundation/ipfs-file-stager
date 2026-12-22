@@ -13,9 +13,18 @@ import config from '../../config/index.js'
 import { generateJwt } from '@coinbase/cdp-sdk/auth'
 import { declareDiscoveryExtension } from '@x402/extensions/bazaar'
 import { PricingProvider } from '../use-cases/pricing-provider.js'
+import {
+  computeRequiredUsdcAtomic,
+  resolveRequiredSatsBCH
+} from '../lib/x402/quote.js'
 
 const DEFAULT_DESCRIPTION = 'Access to protected ipfs-file-stager resources'
 const DEFAULT_TIMEOUT_SECONDS = 120
+
+// CID size lookups (IPFS stat) performed while quoting a 402 response.
+const DEFAULT_SIZE_LOOKUP_TIMEOUT_MS = 5000
+const DEFAULT_SIZE_CACHE_TTL_MS = 5 * 60 * 1000
+const DEFAULT_SIZE_CACHE_MAX_ENTRIES = 500
 
 // Canonical Base USDC contracts, used only when X402_USDC_ASSET is unset. The
 // price returned by DynamicPrice carries an explicit AssetAmount, so a wrong
@@ -134,27 +143,198 @@ export function extractSizeInMbFromContext (context) {
     if (Number.isFinite(size) && size > 0) return size
   }
 
-  // No declared size: price falls back to the minimum charge. The pin-claim
-  // handler re-derives the real size from the CID and rejects underpayment.
+  // No declared size: dynamicPrice() will try to resolve the real size from
+  // the CID via stat(), then fall back to the minimum charge.
   return 0
 }
 
+// Extract the requested CID from an @x402/core HTTPRequestContext. Accepts the
+// request body or the query string. Returns null when no usable CID is present.
+export function extractCidFromContext (context) {
+  const body = typeof context?.adapter?.getBody === 'function'
+    ? context.adapter.getBody()
+    : null
+
+  const candidates = []
+  if (body && typeof body === 'object') {
+    candidates.push(body.cid)
+  }
+  if (typeof context?.adapter?.getQueryParams === 'function') {
+    const query = context.adapter.getQueryParams() || {}
+    candidates.push(query.cid)
+  }
+
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue
+    const cid = candidate.trim()
+    if (cid && cid.length <= 256) return cid
+  }
+
+  return null
+}
+
+function positiveNumber (value, fallback) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+function readUseCases (opts) {
+  if (typeof opts.getUseCases === 'function') {
+    try {
+      return opts.getUseCases()
+    } catch {
+      return null
+    }
+  }
+  if (opts.getUseCases && typeof opts.getUseCases === 'object') return opts.getUseCases
+  if (opts.useCases && typeof opts.useCases === 'object') return opts.useCases
+  return null
+}
+
+function resolveStatFn (opts) {
+  if (typeof opts.stat === 'function') {
+    return async function statByCid (cid) {
+      return opts.stat({ cid })
+    }
+  }
+
+  const hasUseCases = typeof opts.getUseCases === 'function' ||
+    (opts.getUseCases && typeof opts.getUseCases === 'object') ||
+    (opts.useCases && typeof opts.useCases === 'object')
+  if (!hasUseCases) return null
+
+  return async function statByCid (cid) {
+    const ipfsUseCases = readUseCases(opts)?.ipfs
+    if (!ipfsUseCases || typeof ipfsUseCases.stat !== 'function') {
+      throw new Error('IPFS use-case stat() is not available')
+    }
+    return ipfsUseCases.stat({ cid })
+  }
+}
+
+function withTimeout (promise, ms, label) {
+  let timer
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`stat() timed out after ${ms}ms for ${label}`))
+    }, ms)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+  })
+
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer))
+}
+
 // Build a DynamicPrice function (HTTPRequestContext => AssetAmount).
-// price = council satsPerMb x ceil(bytes/1MB), floored at the min-charge
-// constant, converted to USDC at the spot rate (price-API conversion) with
-// the configured buffer. Returns an explicit AssetAmount so the USDC amount is exact.
+//
+// Sizing order:
+//   1. A client-declared size (sizeInMb / aliases, body or query) is used as an
+//      optimisation. The handler still prices against the real CID size.
+//   2. Otherwise, if the request carries a CID and a stat()/getUseCases()
+//      accessor is wired, the real file size is resolved from IPFS (bounded by
+//      a timeout and cached in memory per CID).
+//   3. If any lookup fails (no CID, stat error, timeout), fall back to the
+//      existing floor quote and log a warning; never fail the request here.
+//
+// The amount is max(sizeQuote, USDC cover of the sats the handler will spend),
+// matching generatePinClaim()'s requiredUsdcAtomic so a client that signs the
+// 402 quote is never rejected as underpaying.
 export function buildDynamicPrice (opts = {}) {
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
   const network = opts.network || config.x402?.network
+  const statFn = resolveStatFn(opts)
+  const statTimeoutMs = positiveNumber(opts.statTimeoutMs, DEFAULT_SIZE_LOOKUP_TIMEOUT_MS)
+  const sizeCacheTtlMs = positiveNumber(opts.sizeCacheTtlMs, DEFAULT_SIZE_CACHE_TTL_MS)
+  const sizeCacheMaxEntries = positiveNumber(
+    opts.sizeCacheMaxEntries,
+    DEFAULT_SIZE_CACHE_MAX_ENTRIES
+  )
+  const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now()
+  const warn = typeof opts.warn === 'function'
+    ? opts.warn
+    : (...args) => console.warn(...args)
+  const sizeCache = opts.sizeCache instanceof Map ? opts.sizeCache : new Map()
+  const pendingSizeLookups = new Map()
+
+  function getRequiredSatsBCH () {
+    if (typeof opts.requiredSatsBCH === 'function') return opts.requiredSatsBCH
+    const fromUseCases = readUseCases(opts)?.ipfs?.requiredSatsBCH
+    if (typeof fromUseCases === 'function') return fromUseCases
+    return resolveRequiredSatsBCH()
+  }
+
+  async function lookupFileSizeBytes (cid) {
+    const now = nowFn()
+    const cached = sizeCache.get(cid)
+    if (cached && cached.expiresAt > now) return cached.bytes
+    if (cached) sizeCache.delete(cid)
+
+    if (pendingSizeLookups.has(cid)) return pendingSizeLookups.get(cid)
+
+    const lookup = (async () => {
+      const stats = await withTimeout(statFn(cid), statTimeoutMs, cid)
+      const bytes = Number(stats?.fileSize ?? stats?.fileSizeBytes ?? stats?.size)
+      if (!Number.isFinite(bytes) || bytes <= 0) {
+        throw new Error(`stat() returned no usable file size for CID ${cid}`)
+      }
+
+      sizeCache.set(cid, { bytes, expiresAt: nowFn() + sizeCacheTtlMs })
+      while (sizeCache.size > sizeCacheMaxEntries) {
+        const oldestKey = sizeCache.keys().next().value
+        sizeCache.delete(oldestKey)
+      }
+
+      return bytes
+    })()
+
+    pendingSizeLookups.set(cid, lookup)
+    try {
+      return await lookup
+    } finally {
+      pendingSizeLookups.delete(cid)
+    }
+  }
 
   return async function dynamicPrice (context) {
     const sizeInMb = extractSizeInMbFromContext(context)
-    const fileSizeBytes = sizeInMb > 0 ? Math.ceil(sizeInMb * 1e6) : 0
+    let fileSizeBytes = sizeInMb > 0 ? Math.ceil(sizeInMb * 1e6) : 0
+
+    if (!(sizeInMb > 0)) {
+      const cid = extractCidFromContext(context)
+      if (!cid) {
+        warn('[x402] no sizeInMb declared and no cid in request; quoting the minimum charge.')
+      } else if (!statFn) {
+        warn(`[x402] no stat() accessor available to resolve CID ${cid}; quoting the minimum charge.`)
+      } else {
+        try {
+          const resolvedBytes = await lookupFileSizeBytes(cid)
+          if (resolvedBytes > 0) fileSizeBytes = resolvedBytes
+        } catch (err) {
+          warn(`[x402] failed to resolve size for CID ${cid}: ${err.message || err}. Quoting the minimum charge.`)
+        }
+      }
+    }
+
     const quote = await pricingProvider.priceRequestBytes(fileSizeBytes)
+    let amount = String(quote.usdcAtomic)
+
+    if (fileSizeBytes > 0) {
+      try {
+        const parity = await computeRequiredUsdcAtomic({
+          pricingProvider,
+          fileSizeBytes,
+          sizeQuote: quote,
+          requiredSatsBCH: getRequiredSatsBCH()
+        })
+        amount = parity.requiredUsdcAtomic
+      } catch (err) {
+        warn(`[x402] failed to compute the sats-cover quote for ${fileSizeBytes} bytes: ${err.message || err}. Using the size quote.`)
+      }
+    }
+
     const asset = resolveUsdcAsset(network)
 
     return {
-      amount: quote.usdcAtomic,
+      amount,
       asset,
       // EIP-712 domain params, so the client can sign the EIP-3009
       // transferWithAuthorization and the facilitator can verify it.
@@ -189,7 +369,20 @@ export function buildX402Routes (apiPrefix, opts = {}) {
   getX402PayTo()
 
   const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
-  const dynamicPrice = buildDynamicPrice({ pricingProvider, network })
+  const dynamicPrice = buildDynamicPrice({
+    pricingProvider,
+    network,
+    stat: opts.stat,
+    getUseCases: opts.getUseCases,
+    useCases: opts.useCases,
+    requiredSatsBCH: opts.requiredSatsBCH,
+    statTimeoutMs: opts.statTimeoutMs,
+    sizeCacheTtlMs: opts.sizeCacheTtlMs,
+    sizeCacheMaxEntries: opts.sizeCacheMaxEntries,
+    sizeCache: opts.sizeCache,
+    nowFn: opts.nowFn,
+    warn: opts.warn
+  })
   const dynamicPayTo = buildDynamicPayTo()
 
   const routeKey = opts.routePattern || resolveProtectedRoute(apiPrefix)
