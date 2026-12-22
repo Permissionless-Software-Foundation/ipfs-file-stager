@@ -1647,13 +1647,14 @@ describe('#ipfs-use-case', () => {
         assert.equal(err.message, 'UTXO list is empty')
       }
 
-      // Default: 4 attempts (1 try + 3 retries) with 5s / 15s / 45s backoff.
-      assert.equal(sendStub.callCount, 4)
-      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 4)
-      assert.equal(uut.sleep.callCount, 3)
-      assert.equal(uut.sleep.firstCall.args[0], 5000)
-      assert.equal(uut.sleep.secondCall.args[0], 15000)
-      assert.equal(uut.sleep.thirdCall.args[0], 45000)
+      // Default: 5 attempts (1 try + 4 retries) with 5s / 30s / 90s / 180s backoff.
+      assert.equal(sendStub.callCount, 5)
+      assert.equal(uut.adapters.wallet.bchWallet.initialize.callCount, 5)
+      assert.equal(uut.sleep.callCount, 4)
+      assert.equal(uut.sleep.getCall(0).args[0], 5000)
+      assert.equal(uut.sleep.getCall(1).args[0], 30000)
+      assert.equal(uut.sleep.getCall(2).args[0], 90000)
+      assert.equal(uut.sleep.getCall(3).args[0], 180000)
     })
 
     it('should log the final failed attempt so a 422 carries its error text', async () => {
@@ -1668,10 +1669,10 @@ describe('#ipfs-use-case', () => {
         assert.equal(err.message, 'UTXO list is empty')
       }
 
-      assert.equal(sendStub.callCount, 4)
-      assert.equal(warn.callCount, 4)
+      assert.equal(sendStub.callCount, 5)
+      assert.equal(warn.callCount, 5)
       const last = warn.lastCall.args[0]
-      assert.include(last, 'attempt 4/4')
+      assert.include(last, 'attempt 5/5')
       assert.include(last, 'UTXO list is empty')
       assert.include(last, 'attempts exhausted')
     })
@@ -1702,12 +1703,14 @@ describe('#ipfs-use-case', () => {
       }
 
       try {
-        // Defaults: 4 attempts, 5s then 15s then 45s (exponential x3, capped at 60s).
+        // Defaults: 5 attempts, delays 5s / 30s / 90s / 180s (~5 min envelope).
         const defaults = uut._getFundRetryConfig()
-        assert.equal(defaults.attempts, 4)
+        assert.equal(defaults.attempts, 5)
+        assert.deepEqual(defaults.delaysMs, [5000, 30000, 90000, 180000])
         assert.equal(uut._claimRetryDelay(1, defaults), 5000)
-        assert.equal(uut._claimRetryDelay(2, defaults), 15000)
-        assert.equal(uut._claimRetryDelay(3, defaults), 45000)
+        assert.equal(uut._claimRetryDelay(2, defaults), 30000)
+        assert.equal(uut._claimRetryDelay(3, defaults), 90000)
+        assert.equal(uut._claimRetryDelay(4, defaults), 180000)
 
         process.env.X402_FUND_RETRY_ATTEMPTS = '2'
         process.env.X402_FUND_RETRY_BASE_DELAY_MS = '100'
@@ -1715,6 +1718,7 @@ describe('#ipfs-use-case', () => {
         process.env.X402_FUND_RETRY_MAX_DELAY_MS = '150'
         const envCfg = uut._getFundRetryConfig()
         assert.equal(envCfg.attempts, 2)
+        assert.equal(envCfg.delaysMs, null)
         assert.equal(uut._claimRetryDelay(1, envCfg), 100)
         assert.equal(uut._claimRetryDelay(2, envCfg), 150)
 

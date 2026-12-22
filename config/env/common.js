@@ -79,6 +79,17 @@ function parsePositiveNumber (value, defaultValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue
 }
 
+// Parse a CSV list of positive integers (e.g. '5000,30000,90000'). Returns the
+// default array when the value is unset, blank, or contains no usable entries.
+function parsePositiveNumberList (value, defaultValue) {
+  if (value === undefined || value === null) return defaultValue
+  const parsed = String(value)
+    .split(',')
+    .map(part => Number(part.trim()))
+    .filter(num => Number.isFinite(num) && num > 0)
+  return parsed.length > 0 ? parsed : defaultValue
+}
+
 function toV2Caip2Network (raw) {
   const s = String(raw ?? '').trim()
   if (!s) return 'eip155:8453'
@@ -189,16 +200,23 @@ const x402Defaults = {
   claimRetryMultiplier: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MULTIPLIER, 3),
   claimRetryMaxDelayMs: parsePositiveNumber(process.env.X402_CLAIM_RETRY_MAX_DELAY_MS, 60000),
 
-  // Bounded retry of the BCH wallet funding call (wallet.initialize() +
-  // wallet.send()) when minimal-slp-wallet throws the transient pre-broadcast
-  // "UTXO list is empty" error because the psf-slp-indexer is a block behind
-  // the freshly confirmed top-up. Defaults: 4 attempts (1 try + 3 retries)
-  // with 5s / 15s / 45s backoff between attempts. Other errors are never
-  // retried.
-  fundRetryAttempts: parsePositiveNumber(process.env.X402_FUND_RETRY_ATTEMPTS, 4),
+  // Bounded retry of the BCH wallet funding call when the funding UTXO fetch
+  // returns no spendable UTXOs ("UTXO list is empty") or fails transiently
+  // ("UTXO fetch failed: ..."). A fresh set of UTXOs is fetched before every
+  // attempt. Defaults: 5 attempts (1 try + 4 retries) with an explicit
+  // 5s / 30s / 90s / 180s schedule (~5 min total) so a multi-minute indexer or
+  // consumer-api outage is ridden out. X402_FUND_RETRY_DELAYS_MS overrides the
+  // schedule with a CSV list; if X402_FUND_RETRY_BASE_DELAY_MS, _MULTIPLIER or
+  // _MAX_DELAY_MS are set instead, the exponential envelope is used. Other
+  // errors (insufficient balance, etc.) are never retried.
+  fundRetryAttempts: parsePositiveNumber(process.env.X402_FUND_RETRY_ATTEMPTS, 5),
+  fundRetryDelaysMs: parsePositiveNumberList(
+    process.env.X402_FUND_RETRY_DELAYS_MS,
+    [5000, 30000, 90000, 180000]
+  ),
   fundRetryBaseDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_BASE_DELAY_MS, 5000),
   fundRetryMultiplier: parsePositiveNumber(process.env.X402_FUND_RETRY_MULTIPLIER, 3),
-  fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 60000),
+  fundRetryMaxDelayMs: parsePositiveNumber(process.env.X402_FUND_RETRY_MAX_DELAY_MS, 180000),
 
   // Miner fee rate (sat/B) for the stager's BCH funding tx (wallet.send()).
   // minimal-slp-wallet's send() takes no fee argument; the rate is the wallet

@@ -852,11 +852,15 @@ class IpfsUseCases {
   // Retry configuration for funding the pin claim from the stager wallet.
   // Retries happen only on the transient "UTXO list is empty" error. Env
   // overrides:
-  //   X402_FUND_RETRY_ATTEMPTS      (default 4 attempts = 1 try + 3 retries)
-  //   X402_FUND_RETRY_BASE_DELAY_MS (default 5000)
+  //   X402_FUND_RETRY_ATTEMPTS      (default 5 attempts = 1 try + 4 retries)
+  //   X402_FUND_RETRY_DELAYS_MS     (default 5000,30000,90000,180000)
+  //   X402_FUND_RETRY_BASE_DELAY_MS (default 5000, only with a multiplier/max envelope)
   //   X402_FUND_RETRY_MULTIPLIER    (default 3 -> 5s, 15s, 45s)
-  //   X402_FUND_RETRY_MAX_DELAY_MS  (default 60000)
-  //   X402_FUND_RETRY_DELAYS_MS     (optional explicit CSV, e.g. '5000,15000,45000')
+  //   X402_FUND_RETRY_MAX_DELAY_MS  (default 180000)
+  //
+  // delaysMs precedence: env CSV > (env base/multiplier/max set at call time ->
+  // null, i.e. the exponential envelope) > config.x402.fundRetryDelaysMs >
+  // the code default schedule.
   _getFundRetryConfig () {
     const x = this.config?.x402 || {}
     const parseNum = (value) => {
@@ -866,16 +870,35 @@ class IpfsUseCases {
     }
 
     const attemptsRaw = parseNum(process.env.X402_FUND_RETRY_ATTEMPTS) ??
-      parseNum(x.fundRetryAttempts) ?? 4
-    const attempts = Math.max(1, Math.floor(attemptsRaw))
-    const baseDelayMs = parseNum(process.env.X402_FUND_RETRY_BASE_DELAY_MS) ??
-      parseNum(x.fundRetryBaseDelayMs) ?? 5000
-    const multiplier = parseNum(process.env.X402_FUND_RETRY_MULTIPLIER) ??
-      parseNum(x.fundRetryMultiplier) ?? 3
-    const maxDelayMs = parseNum(process.env.X402_FUND_RETRY_MAX_DELAY_MS) ??
-      parseNum(x.fundRetryMaxDelayMs) ?? 60000
+      parseNum(x.fundRetryAttempts)
+    const attempts = Math.max(1, Math.floor(attemptsRaw ?? 5))
 
-    let delaysMs = null
+    // Exponential envelope: env > config > code defaults. Only values set in
+    // the environment at call time count as an explicit envelope request;
+    // config always carries defaults for these keys, so treating config as
+    // explicit would disable the default delay schedule.
+    const envBaseDelayMs = parseNum(process.env.X402_FUND_RETRY_BASE_DELAY_MS)
+    const envMultiplier = parseNum(process.env.X402_FUND_RETRY_MULTIPLIER)
+    const envMaxDelayMs = parseNum(process.env.X402_FUND_RETRY_MAX_DELAY_MS)
+    const baseDelayMs = envBaseDelayMs ?? parseNum(x.fundRetryBaseDelayMs) ?? 5000
+    const multiplier = envMultiplier ?? parseNum(x.fundRetryMultiplier) ?? 3
+    const maxDelayMs = envMaxDelayMs ?? parseNum(x.fundRetryMaxDelayMs) ?? 180000
+
+    const envExplicitEnvelope = envBaseDelayMs !== undefined ||
+      envMultiplier !== undefined || envMaxDelayMs !== undefined
+
+    // Default schedule: 5s / 30s / 90s / 180s (5 attempts, ~5 min total).
+    // A slp-indexer or consumer-api outage can last minutes, so the original
+    // 5s/15s/45s (~65s) envelope could be exhausted while the UTXO fetch is
+    // still returning an empty set.
+    const DEFAULT_DELAYS_MS = [5000, 30000, 90000, 180000]
+    const configDelaysMs = Array.isArray(x.fundRetryDelaysMs)
+      ? x.fundRetryDelaysMs.map(parseNum).filter(val => val !== undefined)
+      : []
+
+    let delaysMs = envExplicitEnvelope
+      ? null
+      : (configDelaysMs.length > 0 ? configDelaysMs : DEFAULT_DELAYS_MS)
     const rawDelays = (process.env.X402_FUND_RETRY_DELAYS_MS || '').trim()
     if (rawDelays) {
       const parsed = rawDelays
