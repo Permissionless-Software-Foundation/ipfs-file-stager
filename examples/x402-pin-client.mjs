@@ -54,6 +54,13 @@
     6. print the VerifyResponse (PAYMENT-RESPONSE) + claim receipt
        (paymentTxid, claimTxid)
 
+  ── Note on duplicate headers ──────────────────────────────────────────────
+
+  Some proxies/clients join duplicate response headers with a comma (or an
+  edge proxy may copy a header that was already forwarded). If you ever see a
+  PAYMENT-REQUIRED / PAYMENT-RESPONSE parse error, read the first value:
+  getHeaderValue() below already does this for base64 x402 headers.
+
   ── Notes on the dependencies ──────────────────────────────────────────────
 
   - The payment payload is built by @x402/core (x402Client / x402HTTPClient)
@@ -134,16 +141,27 @@ export function isEvmAddress (value) {
 
 // ── 402 parsing ─────────────────────────────────────────────────────────────
 
+// Normalize a header value to a single string. Node's raw header arrays and
+// duplicate headers joined by a proxy / fetch Headers.get (comma-separated)
+// collapse to the first value. x402 payload headers are base64, which never
+// contains a comma, so this is safe for PAYMENT-REQUIRED / PAYMENT-RESPONSE.
+function firstHeaderValue (value) {
+  if (Array.isArray(value)) return value.length ? String(value[0]) : null
+  if (value === undefined || value === null) return null
+  const str = String(value)
+  const comma = str.indexOf(',')
+  return comma === -1 ? str : str.slice(0, comma).trim()
+}
+
 // Read a header from either a fetch Headers instance or a plain object.
 export function getHeaderValue (headers, name) {
   if (!headers) return null
   if (typeof headers.get === 'function') {
-    const value = headers.get(name)
-    return value === undefined || value === null ? null : value
+    return firstHeaderValue(headers.get(name))
   }
   const lower = String(name).toLowerCase()
   for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === lower) return headers[key]
+    if (key.toLowerCase() === lower) return firstHeaderValue(headers[key])
   }
   return null
 }

@@ -142,6 +142,16 @@ describe('#x402 pin client (examples/x402-pin-client.mjs)', () => {
       assert.isNull(getHeaderValue(null, 'PAYMENT-REQUIRED'))
     })
 
+    it('takes the first value when duplicate headers are joined or array-valued', () => {
+      const headers = new Headers()
+      headers.append('PAYMENT-REQUIRED', 'first')
+      headers.append('PAYMENT-REQUIRED', 'second')
+      assert.equal(getHeaderValue(headers, 'PAYMENT-REQUIRED'), 'first')
+      assert.equal(getHeaderValue({ 'x-payment-required': ['a', 'b'] }, 'X-PAYMENT-REQUIRED'), 'a')
+      assert.equal(getHeaderValue({ 'payment-required': 'b64a, b64a' }, 'PAYMENT-REQUIRED'), 'b64a')
+      assert.isNull(getHeaderValue({ 'payment-required': [] }, 'PAYMENT-REQUIRED'))
+    })
+
     it('decodes base64 JSON and throws a labelled error on garbage', () => {
       const encoded = Buffer.from(JSON.stringify({ a: 1 })).toString('base64')
       assert.deepEqual(decodeBase64Json(encoded), { a: 1 })
@@ -163,6 +173,17 @@ describe('#x402 pin client (examples/x402-pin-client.mjs)', () => {
       assert.equal(decoded.paymentRequired.x402Version, 2)
       assert.equal(decoded.paymentRequired.accepts[0].amount, '15000')
       assert.equal(decoded.paymentRequired.accepts[0].payTo, PAY_TO)
+    })
+
+    it('decodes PAYMENT-REQUIRED when a proxy duplicated the header (fetch joins duplicates)', () => {
+      const paymentRequired = makePaymentRequired()
+      const encoded = encodePaymentRequiredHeader(paymentRequired)
+      const headers = new Headers()
+      headers.append('PAYMENT-REQUIRED', encoded)
+      headers.append('PAYMENT-REQUIRED', encoded)
+      const decoded = decodePaymentRequired({ headers, body: {} })
+      assert.equal(decoded.source, 'header')
+      assert.equal(decoded.paymentRequired.accepts[0].amount, '15000')
     })
 
     it('decodes an X-PAYMENT-REQUIRED header alias', () => {
@@ -501,6 +522,19 @@ describe('#x402 pin client (examples/x402-pin-client.mjs)', () => {
       assert.deepEqual(await readResponseBody(makeResponse({ body: { a: 1 } })), { a: 1 })
       assert.equal(await readResponseBody(new Response('plain text')), 'plain text')
       assert.isNull(await readResponseBody(new Response('')))
+    })
+
+    it('decodes PAYMENT-RESPONSE when duplicate headers are joined or array-valued', () => {
+      const settle = { success: true, transaction: '0x' + '12'.repeat(32), network: 'eip155:8453' }
+      const encoded = encodePaymentResponseHeader(settle)
+      const headers = new Headers()
+      headers.append('PAYMENT-RESPONSE', encoded)
+      headers.append('PAYMENT-RESPONSE', encoded)
+      assert.deepEqual(decodeSettlementResponse(headers), settle)
+      assert.deepEqual(
+        decodeSettlementResponse({ 'PAYMENT-RESPONSE': [encoded, encoded] }),
+        settle
+      )
     })
 
     it('decodes PAYMENT-RESPONSE and returns null when absent', () => {
