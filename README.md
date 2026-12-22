@@ -25,6 +25,25 @@ Optional Features:
 
 Per [PS010 v2.0.0](https://github.com/Permissionless-Software-Foundation/specifications), the user pays sats directly to the pin-service payout address (Phase 1: one operator-configured address). This app does not hold a per-payment WIF, does not sweep funds, and does not burn PSF tokens. It only publishes the Pin Claim, with the payment txid in field 2 of the OP_RETURN. The pin-service validates the payment before pinning the file.
 
+### x402 (USDC on Base) Payments
+
+Set `X402_ENABLED=true` to protect `POST /ipfs/generatePinClaim` with the
+[@x402](https://github.com/coinbase/x402) v2 payment middleware and publish the
+`/.well-known/x402` discovery manifest. Pricing is **dynamic** (never a flat
+constant): council `satsPerMb` from the pin-service × `ceil(bytes/1MB)`, floored
+at the min-charge constant, converted to USDC at a BCH/USD spot-rate oracle
+with a buffer. After the facilitator verifies (and settles) the x402 payment,
+the amount is validated against the size-based quote and the stager funds the
+BCH pin claim itself through `psffpp.createPinClaimBCH()`.
+
+Environment variables (documented in `example-run-dev.sh`):
+
+- `X402_ENABLED` / `X402_BAZAAR_ENABLED` / `X402_NETWORK`
+- `X402_USDC_PAYTO_ADDRESS` (dedicated USDC collection address)
+- `X402_SPOT_RATE_URL`, `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
+- `PRIMARY_FACILITATOR`, `ACTIVE_FACILITATORS` (cdp / dexter / payai)
+- `FACILITATOR_KEY_ID`, `FACILITATOR_SECRET_KEY` (Coinbase CDP JWT auth only)
+
 ## Requirements
 
 - node **^20.16.0**

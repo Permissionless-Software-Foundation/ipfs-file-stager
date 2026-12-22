@@ -17,6 +17,14 @@ import PSFFPP from 'psffpp'
 // Local libraries
 // import wlogger from '../adapters/wlogger.js'
 import config from '../../config/index.js'
+import { PricingProvider } from './pricing-provider.js'
+import {
+  validatePaymentCoversQuote,
+  paymentRequiredError
+} from '../lib/x402/payment-header.js'
+
+// Maximum file size accepted by the stager (same bound as upload()).
+const MAX_FILE_SIZE_BYTES = 100000000
 
 class IpfsUseCases {
   constructor (localConfig = {}) {
@@ -43,11 +51,21 @@ class IpfsUseCases {
     this.clearStagedFiles = this.clearStagedFiles.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
+    this.generatePinClaim = this.generatePinClaim.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
     this._getPinServiceQuote = this._getPinServiceQuote.bind(this)
     this._getPaymentTx = this._getPaymentTx.bind(this)
     this._satsPaidToAddress = this._satsPaidToAddress.bind(this)
     this._normalizeAddress = this._normalizeAddress.bind(this)
+    this._fundBchPayment = this._fundBchPayment.bind(this)
+
+    // Council pricing (sats/MB from the pin-service -> USDC at spot). Uses the
+    // same pin-service quote path as getBchCost(), so there is one source of
+    // truth for the council-set price.
+    this.pricingProvider = localConfig.pricingProvider || new PricingProvider({
+      config: this.config,
+      getQuote: () => this._getPinServiceQuote()
+    })
 
     // State
     this.cids = []
@@ -267,6 +285,124 @@ class IpfsUseCases {
       console.error('Error in ipfs-use-cases.js/createPinClaim(): ', err)
       throw err
     }
+  }
+
+  // Generate a Pin Claim for a file paid for over x402 (USDC on Base).
+  //
+  // The @x402/express middleware has already verified the client's
+  // PAYMENT-SIGNATURE header with a facilitator before this runs. This method:
+  //
+  // 1. Validates the inputs and resolves the REAL size of the CID (master's
+  //    stat() path); a client-declared size is never trusted for pricing.
+  // 2. Quotes the council-set price (sats/MB from the pin-service) through
+  //    master's getBchCost() / requiredSatsBCH() fee schedule.
+  // 3. Validates that the x402 amount covers the size-based USDC quote AND the
+  //    USDC equivalent of the sats the stager is about to spend. Underpayment
+  //    is rejected with a 402, so the middleware never settles the payment.
+  // 4. Funds the BCH payment from the stager wallet, then proceeds through
+  //    master's existing createPinClaim() -> psffpp.createPinClaimBCH() path.
+  async generatePinClaim (inObj = {}) {
+    try {
+      const { cid, filename, x402Payment } = inObj
+
+      // Input validation, matching createPinClaim().
+      if (!cid || typeof cid !== 'string') {
+        throw new Error('cid required to create a pin claim.')
+      }
+      if (!filename || typeof filename !== 'string') {
+        throw new Error('filename required to create a pin claim.')
+      }
+
+      if (!x402Payment) {
+        throw paymentRequiredError('x402 payment is required to generate a pin claim.')
+      }
+
+      // Resolve the real file size from the CID. This uses master's stat() path
+      // and the same 100 MB cap as upload().
+      const stats = await this.stat({ cid })
+      const fileSizeBytes = Number(stats?.fileSize)
+      if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) {
+        throw new Error(`Could not determine the size of CID ${cid}.`)
+      }
+      if (fileSizeBytes > MAX_FILE_SIZE_BYTES) {
+        throw new Error(`File exceeds max file size of ${MAX_FILE_SIZE_BYTES}`)
+      }
+
+      // Council quote from the pin-service (PS010 v2.0.0 §6).
+      const { address: payoutAddress, satsRequired } = await this.getBchCost({
+        sizeInMb: fileSizeBytes / 1e6
+      })
+
+      // Payment -> price validation. The required USDC is the greater of the
+      // size-based dynamic quote and the USDC equivalent of the sats the stager
+      // is about to spend on the BCH claim.
+      const sizeQuote = await this.pricingProvider.priceRequestBytes(fileSizeBytes)
+      const satsCover = await this.pricingProvider.usdcForSats(satsRequired)
+      const requiredUsdcAtomic = BigInt(sizeQuote.usdcAtomic) >= BigInt(satsCover.usdcAtomic)
+        ? String(sizeQuote.usdcAtomic)
+        : String(satsCover.usdcAtomic)
+      const requiredUsdc = Number(requiredUsdcAtomic) / 1e6
+
+      const paymentCheck = validatePaymentCoversQuote({
+        payment: x402Payment,
+        requiredUsdcAtomic,
+        requiredUsdc,
+        payTo: this.config.x402?.usdcPayToAddress
+      })
+
+      if (!paymentCheck.covered) {
+        throw paymentRequiredError(`x402 payment rejected: ${paymentCheck.reason}`)
+      }
+      console.log(
+        `x402 payment covers quote: paid ${paymentCheck.paidUsdc} USDC >= required ${paymentCheck.requiredUsdc} USDC ` +
+        `(${satsRequired} sats / ${sizeQuote.satsPerMb} sats per MB)`
+      )
+
+      // Fund the BCH payment from the stager wallet.
+      const paymentTxid = await this._fundBchPayment({ address: payoutAddress, satsRequired })
+
+      // Proceed through master's existing createPinClaimBCH path.
+      const claim = await this.createPinClaim({ cid, filename, paymentTxid })
+
+      return {
+        success: true,
+        paymentTxid,
+        claimTxid: claim.claimTxid,
+        x402: {
+          payer: x402Payment.from,
+          scheme: x402Payment.scheme,
+          network: x402Payment.network,
+          nonce: x402Payment.nonce,
+          amountAtomic: paymentCheck.paidAtomic,
+          amountUsdc: paymentCheck.paidUsdc,
+          requiredUsdc: paymentCheck.requiredUsdc
+        }
+      }
+    } catch (err) {
+      console.error('Error in ipfs-use-cases.js/generatePinClaim(): ', err)
+      throw err
+    }
+  }
+
+  // Broadcast the BCH payment that funds a pin claim, from the stager wallet.
+  async _fundBchPayment (inObj = {}) {
+    const { address, satsRequired } = inObj
+
+    const wallet = this.adapters.wallet.bchWallet
+    if (typeof wallet.initialize === 'function') {
+      await wallet.initialize()
+    }
+
+    if (typeof wallet.send !== 'function') {
+      throw new Error('The BCH wallet does not implement send(). Can not fund the pin claim.')
+    }
+
+    const paymentTxid = await wallet.send([{ address, amountSat: satsRequired }])
+    if (!paymentTxid) {
+      throw new Error('Failed to broadcast the BCH payment for the pin claim.')
+    }
+
+    return paymentTxid
   }
 
   // Get the cost to pin a file, in satoshis (PS010 v2.0.0 §6, steps 1-3).

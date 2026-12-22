@@ -62,6 +62,102 @@ function parseBootstrapServers (envVal) {
   return servers
 }
 
+// BEGIN x402 (Base USDC) CONFIGURATION
+//
+// All values are env-driven, with safe defaults. No key material or payout
+// address is ever hardcoded here.
+function normalizeBoolean (value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue
+  const normalized = String(value).trim().toLowerCase()
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true
+  return defaultValue
+}
+
+function parsePositiveNumber (value, defaultValue) {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue
+}
+
+function toV2Caip2Network (raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return 'eip155:8453'
+  const lower = s.toLowerCase()
+  if (lower === 'base' || lower === 'eip155:8453') return 'eip155:8453'
+  if (lower === 'base-sepolia' || lower === 'eip155:84532') return 'eip155:84532'
+  if (lower.startsWith('eip155:')) return s
+  return s
+}
+
+const x402Network = toV2Caip2Network(
+  process.env.X402_NETWORK || process.env.x402_NETWORK || 'eip155:8453'
+)
+
+const primaryFacilitatorRaw = (process.env.PRIMARY_FACILITATOR || 'cdp').trim().toLowerCase()
+const x402PrimaryKeys = new Set(['cdp', 'dexter', 'payai'])
+const primaryFacilitator = x402PrimaryKeys.has(primaryFacilitatorRaw)
+  ? primaryFacilitatorRaw
+  : 'cdp'
+
+// CSV list of fallback facilitators (e.g. 'dexter,payai'). Unset means only the
+// primary facilitator is used.
+const activeFacilitators = (process.env.ACTIVE_FACILITATORS || '')
+  .split(',')
+  .map(k => k.trim().toLowerCase())
+  .filter(k => x402PrimaryKeys.has(k))
+
+function resolveX402FacilitatorUrl () {
+  const explicit = (process.env.x402_FACILITATOR_URL || '').trim()
+  if (explicit) return explicit.replace(/\/$/, '')
+
+  if (primaryFacilitator === 'dexter') return 'https://x402.dexter.cash'
+  if (primaryFacilitator === 'payai') {
+    return (process.env.PAYAI_FACILITATOR_URL || 'https://facilitator.payai.network')
+      .trim()
+      .replace(/\/$/, '')
+  }
+  return 'https://api.cdp.coinbase.com/platform/v2/x402'
+}
+
+const x402Defaults = {
+  // Default off so existing deployments work without a USDC payTo address.
+  enabled: normalizeBoolean(process.env.X402_ENABLED, false),
+  bazaarEnabled: normalizeBoolean(process.env.X402_BAZAAR_ENABLED, true),
+
+  facilitatorUrl: resolveX402FacilitatorUrl(),
+  facilitatorKeyId: process.env.FACILITATOR_KEY_ID || '',
+  facilitatorSecretKey: process.env.FACILITATOR_SECRET_KEY || '',
+  primaryFacilitator,
+  activeFacilitators,
+
+  // CAIP-2 network ID (Base mainnet by default).
+  network: x402Network,
+
+  // Dedicated USDC collection address (payTo) on Base.
+  usdcPayToAddress: (process.env.X402_USDC_PAYTO_ADDRESS || '').trim(),
+  // Optional USDC asset override. When empty, the payment scheme resolves the
+  // canonical USDC contract for the configured network.
+  usdcAssetAddress: (process.env.X402_USDC_ASSET || '').trim(),
+
+  // Path/verb protected by the x402 payment middleware. When empty, it is
+  // derived from apiPrefix: 'POST {apiPrefix}/generatePinClaim'.
+  routePattern: (process.env.X402_ROUTE_PATTERN || '').trim(),
+
+  // BCH/USD spot-rate oracle. Coinbase's public spot endpoint is the default;
+  // any endpoint returning a JSON spot price is accepted (see PricingProvider).
+  spotRateUrl: (
+    process.env.X402_SPOT_RATE_URL || 'https://api.coinbase.com/v2/prices/BCH-USD/spot'
+  ).trim(),
+  // Multiplier applied to the spot conversion (covers drift + swap friction).
+  spotBuffer: parsePositiveNumber(process.env.X402_SPOT_BUFFER, 1.1),
+  // Minimum charge in USDC, so dust-sized requests are never underpriced.
+  minChargeUsdc: parsePositiveNumber(process.env.X402_MIN_CHARGE_USDC, 0.01),
+  // Cache TTLs (seconds) for the council sats/MB rate and the spot rate.
+  pricingCacheTtlSeconds: parsePositiveNumber(process.env.X402_PRICING_CACHE_TTL, 60),
+  spotCacheTtlSeconds: parsePositiveNumber(process.env.X402_SPOT_CACHE_TTL, 60)
+}
+// END x402 CONFIGURATION
+
 export default {
   // Configure TCP port.
   port: process.env.PORT || 5040,
@@ -207,5 +303,11 @@ export default {
   disableNewAccounts: process.env.DISABLE_NEW_ACCOUNTS ? true : false,
 
   // Admin password
-  adminPassword: process.env.ADMIN_PASSWORD
+  adminPassword: process.env.ADMIN_PASSWORD,
+
+  // REST API base path (used for the x402 route + discovery manifest).
+  apiPrefix: process.env.API_PREFIX || '/ipfs',
+
+  // x402 (USDC on Base) payment layer.
+  x402: x402Defaults
 }

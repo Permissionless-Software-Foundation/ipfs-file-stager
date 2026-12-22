@@ -7,6 +7,7 @@
 // Local libraries
 import wlogger from '../../../adapters/wlogger.js'
 import config from '../../../../config/index.js'
+import { extractX402Payment } from '../../../lib/x402/payment-header.js'
 
 class IpfsRESTControllerLib {
   constructor (localConfig = {}) {
@@ -40,6 +41,7 @@ class IpfsRESTControllerLib {
     this.stat = this.stat.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
+    this.generatePinClaim = this.generatePinClaim.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
   }
 
@@ -383,6 +385,52 @@ class IpfsRESTControllerLib {
       ctx.body = result
     } catch (err) {
       console.error('Error in ipfs/controller.js/createPinClaim(): ', err)
+      this.handleError(ctx, err)
+    }
+  }
+
+  /**
+   * @api {post} /ipfs/generatePinClaim Generate a Pin Claim for a file paid over x402.
+   * @apiPermission public
+   * @apiName generatePinClaim
+   * @apiGroup REST BCH
+   * @apiDescription Generate a Pin Claim for a file paid with x402 (USDC on
+   * Base). The x402 payment middleware protects this route: the 402 quote is
+   * dynamic (council sats/MB × size, converted to USDC). After the facilitator
+   * verifies the payment, the amount is validated against the size-based quote
+   * and the stager funds the BCH pin claim itself.
+   *
+   * @apiParam {String} cid CID of the uploaded file.
+   * @apiParam {String} filename Original filename, with extension.
+   * @apiParam {Number} [sizeInMb] Size of the file, in megabytes (hint only).
+   *
+   * @apiExample Example usage:
+   * curl -H "Content-Type: application/json" -X POST \
+   * -d '{ "cid": "bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq", \
+   * "filename": "test.txt", "sizeInMb": 1 }' \
+   * localhost:5040/ipfs/generatePinClaim
+   *
+   * @apiSuccess {Boolean} success Always true on success.
+   * @apiSuccess {String} paymentTxid TXID of the BCH payment that funds the claim.
+   * @apiSuccess {String} claimTxid TXID of the Pin Claim transaction.
+   * @apiSuccess {Object} x402 Details of the x402 payment that was accepted.
+   */
+  async generatePinClaim (ctx) {
+    try {
+      const { cid, filename, sizeInMb, fileSizeInMegabytes } = ctx.request.body || {}
+
+      const x402Payment = extractX402Payment(ctx)
+
+      const result = await this.useCases.ipfs.generatePinClaim({
+        cid,
+        filename,
+        sizeInMb: sizeInMb ?? fileSizeInMegabytes,
+        x402Payment
+      })
+
+      ctx.body = result
+    } catch (err) {
+      console.error('Error in ipfs/controller.js/generatePinClaim(): ', err)
       this.handleError(ctx, err)
     }
   }

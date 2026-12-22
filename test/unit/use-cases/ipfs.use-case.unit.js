@@ -558,4 +558,284 @@ describe('#ipfs-use-case', () => {
       }
     })
   })
+
+  describe('#generatePinClaim (x402 -> BCH pin claim wiring)', () => {
+    const PAY_TO = '0x' + 'a'.repeat(40)
+    const PAYER = '0x' + 'b'.repeat(40)
+    const BCH_FUNDING_TXID = 'aa'.repeat(32)
+    let origX402
+
+    // Build a decoded x402 payment object (as extractX402Payment() returns).
+    function makePayment (valueAtomic, overrides = {}) {
+      return {
+        x402Version: 2,
+        scheme: 'exact',
+        network: 'eip155:8453',
+        amountAtomic: valueAtomic,
+        from: PAYER,
+        to: PAY_TO,
+        nonce: '0x' + '1'.repeat(64),
+        ...overrides
+      }
+    }
+
+    // 1 MB at 2000 sats/MB and $500/BCH with a 1.1 buffer = $0.011 (11000 atomic).
+    const REQUIRED_1MB_ATOMIC = '11000'
+
+    beforeEach(() => {
+      origX402 = { ...uut.config.x402 }
+      uut.config.x402 = {
+        ...origX402,
+        usdcPayToAddress: PAY_TO,
+        spotBuffer: 1.1,
+        minChargeUsdc: 0.01
+      }
+      sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
+      sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+      sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(500)
+    })
+
+    afterEach(() => {
+      uut.config.x402 = origX402
+    })
+
+    it('should validate payment, fund the BCH claim, and proceed through createPinClaimBCH', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([
+        { txid: BCH_FUNDING_TXID, vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }] }
+      ])
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+      })
+
+      assert.isTrue(result.success)
+      assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+      assert.equal(result.claimTxid, 'fake-claim-txid')
+      assert.equal(result.x402.payer, PAYER)
+      assert.equal(result.x402.amountAtomic, REQUIRED_1MB_ATOMIC)
+      assert.equal(result.x402.amountUsdc, 0.011)
+
+      // The stager funded the PS010 quote itself (2000 sats for 1 MB).
+      assert.isTrue(sendStub.calledOnce)
+      assert.deepEqual(sendStub.firstCall.args[0], [
+        { address: PAYOUT_ADDRESS, amountSat: 2000 }
+      ])
+    })
+
+    it('should reject an underpaid x402 payment with a 402 and never fund the claim', async () => {
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'x' })
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment('5000')
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'x402 payment rejected')
+        assert.include(err.message, 'underpaid')
+      }
+
+      assert.isFalse(sendStub.called, 'must not spend BCH on an underpaid request')
+      assert.isFalse(claimStub.called, 'must not create a pin claim on an underpaid request')
+    })
+
+    it('should require an x402 payment', async () => {
+      try {
+        await uut.generatePinClaim({ cid: CID, filename: 'test.txt' })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'x402 payment is required')
+      }
+    })
+
+    it('should reject a payment addressed to the wrong payTo', async () => {
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { to: '0x' + 'f'.repeat(40) })
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'addressed to')
+      }
+    })
+
+    it('should price against the real CID size, not a smaller client-declared size', async () => {
+      // Client claims 0.1 MB, but the CID is 5 MB: quote must cover 5 MB.
+      uut.stat.resolves({ cid: CID, fileSize: 5000000 })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          sizeInMb: 0.1,
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'underpaid')
+      }
+    })
+
+    it('should require a cid', async () => {
+      try {
+        await uut.generatePinClaim({ filename: 'test.txt', x402Payment: makePayment('999999') })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'cid required to create a pin claim.')
+      }
+    })
+
+    it('should require a filename', async () => {
+      try {
+        await uut.generatePinClaim({ cid: CID, x402Payment: makePayment('999999') })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'filename required to create a pin claim.')
+      }
+    })
+
+    it('should reject a CID whose size can not be determined', async () => {
+      uut.stat.resolves({ cid: CID, fileSize: 0 })
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'Could not determine the size')
+      }
+    })
+
+    it('should reject a file above the 100 MB cap', async () => {
+      uut.stat.resolves({ cid: CID, fileSize: 100000001 })
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment('999999999')
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'File exceeds max file size')
+      }
+    })
+
+    it('should fail if the BCH payment can not be broadcast', async () => {
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(null)
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'Failed to broadcast the BCH payment')
+      }
+    })
+
+    it('should fail if the wallet can not send BCH', async () => {
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').value(undefined)
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'does not implement send()')
+      }
+    })
+
+    it('should require the x402 amount to cover the size-based quote (min 1 MB unit)', async () => {
+      // 10 bytes -> billed as 1 MB at 2000 sats/MB = $0.011 (11000 atomic).
+      uut.stat.resolves({ cid: CID, fileSize: 10 })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fake-claim-txid' })
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment('10999')
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'underpaid')
+      }
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment('11000')
+      })
+      assert.isTrue(result.success)
+      assert.equal(result.x402.requiredUsdc, 0.011)
+    })
+
+    it('should floor the quote at the min-charge constant for tiny files', async () => {
+      // With a near-zero spot rate the USDC equivalent floors at $0.01.
+      uut.pricingProvider.getSpotRateUsdPerBch.resolves(0.01)
+      uut.stat.resolves({ cid: CID, fileSize: 10 })
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fake-claim-txid' })
+
+      const quote = await uut.pricingProvider.priceRequestBytes(10)
+      assert.isTrue(quote.minChargeApplied)
+      assert.equal(quote.usdcAtomic, '10000')
+
+      try {
+        await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment('9999')
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 402)
+        assert.include(err.message, 'underpaid')
+      }
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment('10000')
+      })
+      assert.isTrue(result.success)
+      assert.equal(result.x402.requiredUsdc, 0.01)
+    })
+  })
 })

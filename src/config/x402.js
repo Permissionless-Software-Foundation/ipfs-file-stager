@@ -1,0 +1,390 @@
+/*
+  x402 (USDC on Base) payment-layer configuration.
+
+  Facilitator registry, CDP JWT auth, bazaar discovery extension, and the
+  dynamic council-priced route configuration for @x402/core 2.6.0.
+
+  Pricing is NEVER a flat constant: the route's `accepts.price` and
+  `accepts.payTo` are DynamicPrice / DynamicPayTo functions (HTTPRequestContext
+  => value) supplied by the PricingProvider use-case and this config module.
+*/
+
+import config from '../../config/index.js'
+import { generateJwt } from '@coinbase/cdp-sdk/auth'
+import { declareDiscoveryExtension } from '@x402/extensions/bazaar'
+import { PricingProvider } from '../use-cases/pricing-provider.js'
+
+const DEFAULT_DESCRIPTION = 'Access to protected ipfs-file-stager resources'
+const DEFAULT_TIMEOUT_SECONDS = 120
+
+// Canonical Base USDC contracts, used only when X402_USDC_ASSET is unset. The
+// price returned by DynamicPrice carries an explicit AssetAmount, so a wrong
+// asset can never be silently substituted by the scheme.
+const USDC_ASSETS = {
+  'eip155:8453': '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  'eip155:84532': '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+}
+
+const FACILITATORS = {
+  cdp: {
+    name: 'Coinbase CDP',
+    url: 'https://api.cdp.coinbase.com/platform/v2/x402',
+    requiresAuth: true,
+    authType: 'jwt'
+  },
+  dexter: {
+    name: 'Dexter',
+    url: 'https://x402.dexter.cash',
+    requiresAuth: false,
+    authType: 'none'
+  },
+  payai: {
+    name: 'PayAI',
+    url: 'https://facilitator.payai.network',
+    requiresAuth: false,
+    authType: 'none'
+  }
+}
+
+export function assertEvmPayTo (payTo) {
+  if (typeof payTo !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(payTo)) {
+    throw new Error(
+      'X402_USDC_PAYTO_ADDRESS must be a 0x-prefixed 40-hex EVM address (Base USDC settlement).'
+    )
+  }
+}
+
+// Resolve the configured USDC collection address (payTo). Fails closed.
+export function getX402PayTo () {
+  const payTo = (config.x402?.usdcPayToAddress || '').trim()
+  if (!payTo) {
+    throw new Error('X402_USDC_PAYTO_ADDRESS is required for x402 v2 payTo.')
+  }
+  assertEvmPayTo(payTo)
+  return payTo
+}
+
+// Resolve the USDC asset contract for the configured network, unless the
+// operator explicitly set X402_USDC_ASSET.
+export function resolveUsdcAsset (network) {
+  const explicit = (config.x402?.usdcAssetAddress || '').trim()
+  if (explicit) return explicit
+  const asset = USDC_ASSETS[network]
+  if (!asset) {
+    throw new Error(`No default USDC asset known for network ${network}. Set X402_USDC_ASSET.`)
+  }
+  return asset
+}
+
+function apiPrefixWithSlash (apiPrefix) {
+  const prefix = apiPrefix || config.apiPrefix || '/ipfs'
+  const normalized = prefix.endsWith('/') ? prefix.slice(0, -1) : prefix
+  return normalized.startsWith('/') ? normalized : `/${normalized}`
+}
+
+// Extract the requested file size (in MB) from an @x402/core HTTPRequestContext.
+// Accepts the request body (master's `sizeInMb` plus the legacy
+// `fileSizeInMegabytes` / `fileSizeMb` aliases) or the query string.
+export function extractSizeInMbFromContext (context) {
+  const body = typeof context?.adapter?.getBody === 'function'
+    ? context.adapter.getBody()
+    : null
+
+  const candidates = []
+  if (body && typeof body === 'object') {
+    candidates.push(body.sizeInMb, body.fileSizeInMegabytes, body.fileSizeMb)
+  }
+  if (typeof context?.adapter?.getQueryParams === 'function') {
+    const query = context.adapter.getQueryParams() || {}
+    candidates.push(query.sizeInMb, query.fileSizeInMegabytes, query.fileSizeMb)
+  }
+
+  for (const candidate of candidates) {
+    const size = Number(candidate)
+    if (Number.isFinite(size) && size > 0) return size
+  }
+
+  // No declared size: price falls back to the minimum charge. The pin-claim
+  // handler re-derives the real size from the CID and rejects underpayment.
+  return 0
+}
+
+// Build a DynamicPrice function (HTTPRequestContext => AssetAmount).
+// price = council satsPerMb x ceil(bytes/1MB), floored at the min-charge
+// constant, converted to USDC at the spot oracle rate with the configured
+// buffer. Returns an explicit AssetAmount so the USDC amount is exact.
+export function buildDynamicPrice (opts = {}) {
+  const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
+  const network = opts.network || config.x402?.network
+
+  return async function dynamicPrice (context) {
+    const sizeInMb = extractSizeInMbFromContext(context)
+    const fileSizeBytes = sizeInMb > 0 ? Math.ceil(sizeInMb * 1e6) : 0
+    const quote = await pricingProvider.priceRequestBytes(fileSizeBytes)
+
+    return {
+      amount: quote.usdcAtomic,
+      asset: resolveUsdcAsset(network)
+    }
+  }
+}
+
+// Build a DynamicPayTo function (HTTPRequestContext => 0x address).
+export function buildDynamicPayTo () {
+  return function dynamicPayTo () {
+    return getX402PayTo()
+  }
+}
+
+// Resolve the protected route pattern. Defaults to the pin-claim generation
+// endpoint derived from apiPrefix; X402_ROUTE_PATTERN can override it.
+export function resolveProtectedRoute (apiPrefix) {
+  const explicit = (config.x402?.routePattern || '').trim()
+  if (explicit) return explicit
+  return `POST ${apiPrefixWithSlash(apiPrefix)}/generatePinClaim`
+}
+
+export function buildX402Routes (apiPrefix, opts = {}) {
+  const prefixWithSlash = apiPrefixWithSlash(apiPrefix)
+
+  const network = config.x402?.network
+  if (!network) throw new Error('x402 network is required (set X402_NETWORK).')
+
+  // Validate the payTo address eagerly, so a bad deployment fails at startup
+  // rather than on the first paid request.
+  getX402PayTo()
+
+  const pricingProvider = opts.pricingProvider || new PricingProvider({ config })
+  const dynamicPrice = buildDynamicPrice({ pricingProvider, network })
+  const dynamicPayTo = buildDynamicPayTo()
+
+  const routeKey = opts.routePattern || resolveProtectedRoute(apiPrefix)
+  const minChargeUsdc = config.x402?.minChargeUsdc
+
+  const entry = {
+    accepts: [
+      {
+        scheme: 'exact',
+        payTo: dynamicPayTo,
+        price: dynamicPrice,
+        network,
+        maxTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS
+      }
+    ],
+    description: `${DEFAULT_DESCRIPTION} (dynamic council pricing in USDC on Base, min ${minChargeUsdc} USDC)`,
+    mimeType: 'application/json'
+  }
+
+  if (config.x402?.bazaarEnabled) {
+    entry.extensions = declareDiscoveryExtension({
+      output: {
+        example: {
+          service: 'ipfs-file-stager',
+          apiPrefix: prefixWithSlash,
+          description: 'IPFS file staging for PSF File Pinning (x402 USDC on Base)'
+        }
+      }
+    })
+  }
+
+  return {
+    [routeKey]: entry
+  }
+}
+
+export const DEFAULT_MULTI_FACILITATORS = ['cdp', 'dexter', 'payai']
+
+export function getFacilitatorHttpUrl (key) {
+  const k = String(key || 'cdp').trim().toLowerCase()
+  if (k === 'dexter') return 'https://x402.dexter.cash'
+  if (k === 'payai') {
+    return (process.env.PAYAI_FACILITATOR_URL || 'https://facilitator.payai.network')
+      .trim()
+      .replace(/\/$/, '')
+  }
+  return 'https://api.cdp.coinbase.com/platform/v2/x402'
+}
+
+export function resolvePrimaryFacilitatorKey () {
+  const primaryRaw = (
+    process.env.PRIMARY_FACILITATOR ||
+    config.x402?.primaryFacilitator ||
+    'cdp'
+  ).trim().toLowerCase()
+  return FACILITATORS[primaryRaw] ? primaryRaw : 'cdp'
+}
+
+export function getActiveFacilitatorKeys () {
+  const primary = resolvePrimaryFacilitatorKey()
+
+  // config.x402.activeFacilitators is parsed from ACTIVE_FACILITATORS env at
+  // config load; re-read the env so tests and runtime overrides work.
+  const rawEnv = (process.env.ACTIVE_FACILITATORS || '').trim()
+  let fromEnv
+  if (rawEnv) {
+    fromEnv = rawEnv.split(',').map(s => s.trim().toLowerCase()).filter(k => FACILITATORS[k])
+  } else if (Array.isArray(config.x402?.activeFacilitators)) {
+    fromEnv = config.x402.activeFacilitators.filter(k => FACILITATORS[k])
+  } else {
+    fromEnv = []
+  }
+
+  if (fromEnv.length === 0) {
+    return [primary]
+  }
+  const rest = fromEnv.filter(k => k !== primary)
+  return [primary, ...new Set(rest)]
+}
+
+export function getFacilitatorConnectionOptions () {
+  const keys = getActiveFacilitatorKeys()
+  return keys.map(key => {
+    const cfg = getFacilitatorConfig(key)
+    const url =
+      keys.length === 1 ? config.x402.facilitatorUrl : getFacilitatorHttpUrl(key)
+    return {
+      key,
+      name: cfg.name,
+      url,
+      requiresAuth: Boolean(cfg.requiresAuth)
+    }
+  })
+}
+
+export function getX402Settings () {
+  return {
+    enabled: Boolean(config.x402?.enabled),
+    bazaarEnabled: Boolean(config.x402?.bazaarEnabled),
+    activeFacilitatorKeys: getActiveFacilitatorKeys(),
+    facilitatorUrl: config.x402?.facilitatorUrl,
+    primaryFacilitator: config.x402?.primaryFacilitator || 'cdp',
+    network: config.x402?.network,
+    usdcPayToAddress: config.x402?.usdcPayToAddress,
+    minChargeUsdc: config.x402?.minChargeUsdc,
+    spotRateUrl: config.x402?.spotRateUrl,
+    spotBuffer: config.x402?.spotBuffer,
+    protectedRoute: resolveProtectedRoute(config.apiPrefix),
+    facilitators: FACILITATORS
+  }
+}
+
+export function getX402WellKnownManifest (apiPrefix) {
+  const prefixWithSlash = apiPrefixWithSlash(apiPrefix)
+
+  const network = config.x402?.network
+  if (!network) throw new Error('x402 network is required (set X402_NETWORK).')
+
+  const payTo = getX402PayTo()
+  const minChargeUsdc = config.x402?.minChargeUsdc
+
+  return {
+    x402Version: 2,
+    network,
+    facilitator: {
+      url: config.x402.facilitatorUrl
+    },
+    resources: [
+      {
+        resource: `${prefixWithSlash}/*`,
+        type: 'http',
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: 'exact',
+            network,
+            price: {
+              dynamic: true,
+              minimum: minChargeUsdc,
+              currency: 'USDC',
+              description: 'council satsPerMb x ceil(bytes/1MB), converted at the BCH/USD spot rate with buffer'
+            },
+            payTo,
+            maxTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
+            description: `${DEFAULT_DESCRIPTION} (dynamic council pricing in USDC on Base, min ${minChargeUsdc} USDC)`,
+            mimeType: 'application/json',
+            extra: {}
+          }
+        ]
+      }
+    ]
+  }
+}
+
+export function getX402AgentAuthPricing () {
+  const x402 = config.x402
+  if (!x402?.enabled || !x402.usdcPayToAddress || !x402.network) return null
+  try {
+    assertEvmPayTo(x402.usdcPayToAddress)
+  } catch {
+    return null
+  }
+  return {
+    scheme: 'exact',
+    x402Version: 2,
+    network: x402.network,
+    payTo: x402.usdcPayToAddress,
+    minChargeUsdc: x402.minChargeUsdc,
+    facilitatorUrl: x402.facilitatorUrl
+  }
+}
+
+// CDP JWT auth headers for the facilitator endpoints. When either CDP key is
+// missing, empty header objects are returned (the CDP facilitator will reject
+// the call, but non-CDP facilitators work without auth).
+export async function createAuthHeader (deps = {}) {
+  const signJwt = deps.generateJwt || generateJwt
+  const id = config.x402?.facilitatorKeyId
+  const secret = config.x402?.facilitatorSecretKey
+  if (!id || !secret) {
+    return {
+      verify: {},
+      settle: {},
+      supported: {}
+    }
+  }
+
+  const verifyToken = await signJwt({
+    apiKeyId: id,
+    apiKeySecret: secret,
+    requestMethod: 'POST',
+    requestHost: 'api.cdp.coinbase.com',
+    requestPath: '/platform/v2/x402/verify'
+  })
+  const settleToken = await signJwt({
+    apiKeyId: id,
+    apiKeySecret: secret,
+    requestMethod: 'POST',
+    requestHost: 'api.cdp.coinbase.com',
+    requestPath: '/platform/v2/x402/settle'
+  })
+  const supportedToken = await signJwt({
+    apiKeyId: id,
+    apiKeySecret: secret,
+    requestMethod: 'GET',
+    requestHost: 'api.cdp.coinbase.com',
+    requestPath: '/platform/v2/x402/supported'
+  })
+
+  return {
+    verify: {
+      Authorization: `Bearer ${verifyToken}`
+    },
+    settle: {
+      Authorization: `Bearer ${settleToken}`
+    },
+    supported: {
+      Authorization: `Bearer ${supportedToken}`
+    }
+  }
+}
+
+export function getFacilitatorConfig (name = 'cdp') {
+  const key = String(name || 'cdp').trim().toLowerCase()
+  return FACILITATORS[key] || FACILITATORS.cdp
+}
+
+export function facilitatorRequiresAuth (name = 'cdp') {
+  const key = String(name || 'cdp').trim().toLowerCase()
+  const cfg = FACILITATORS[key]
+  return cfg ? cfg.requiresAuth : false
+}
