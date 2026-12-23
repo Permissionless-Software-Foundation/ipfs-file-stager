@@ -249,12 +249,14 @@ export class PricingProvider {
     const minChargeRaw = Number(x402.minChargeUsdc)
     const minChargeUsdc = Number.isFinite(minChargeRaw) && minChargeRaw > 0 ? minChargeRaw : 0.01
 
-    // Atomic units (1e-6 USDC) = bytes * usdcPerMb. toFixed(6) strips
-    // IEEE-754 noise (e.g. 20000.019999999997 -> 20000.02) before the ceiling.
-    const meteredAtomicFloat = Number((fileSizeBytes * usdcPerMb).toFixed(6))
-    const meteredUsdcAtomic = Math.max(1, Math.ceil(meteredAtomicFloat))
-    const minChargeAtomicFloat = Number((minChargeUsdc * USDC_SCALE).toFixed(6))
-    const minChargeAtomic = Math.max(1, Math.ceil(minChargeAtomicFloat))
+    // Exact integer math: convert the per-MB price to atomic units per MB once
+    // (20000 for the default $0.02/MB), then pro-rate by bytes:
+    //   atomic = ceil(bytes * atomicPerMb / 1e6)   (== ceil(bytes / 50) at $0.02/MB)
+    // No float step: 0.02 * 1.2e6 is 24000.000000000004 in IEEE-754, and a
+    // naive ceil(x * 1e6) / 1e6 would quote 24001 instead of 24000.
+    const usdcPerMbAtomic = Math.round(usdcPerMb * USDC_SCALE)
+    const meteredUsdcAtomic = Math.max(1, Math.ceil((fileSizeBytes * usdcPerMbAtomic) / USDC_SCALE))
+    const minChargeAtomic = Math.max(1, Math.round(minChargeUsdc * USDC_SCALE))
 
     const usdcAtomic = String(Math.max(meteredUsdcAtomic, minChargeAtomic))
     const minChargeApplied = meteredUsdcAtomic < minChargeAtomic

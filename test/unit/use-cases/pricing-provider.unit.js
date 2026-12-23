@@ -310,10 +310,15 @@ describe('#PricingProvider', () => {
 
       const cases = [
         [44, '10000', true],
+        [500000, '10000', false], // meter == min at exactly 0.5 MB (0.01 USDC)
+        [400000, '10000', true], // ceil(400000/50)=8000 < 10000 -> minimum binds
+        [500001, '10001', false],
         [1000000, '20000', false],
         [1000001, '20001', false],
         [1200000, '24000', false],
+        [3300000, '66000', false],
         [5000000, '100000', false],
+        [7000000, '140000', false],
         [10000000, '200000', false]
       ]
       for (const [bytes, expected, minApplied] of cases) {
