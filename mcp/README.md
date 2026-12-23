@@ -121,8 +121,13 @@ Published to npm by the repo's Jenkins semantic-release pipeline — the root `p
 and once with `pkgRoot: "mcp"` (`npmPublish: true`) to bump and publish this package. There is
 nothing to run locally: a `feat`/`fix` commit merged to `master` releases a new version.
 
-Note the version tracks the ipfs-file-stager release tag (both packages are bumped together by
-the same run).
+The version number tracks the **stager's release, not this package's maturity** — the first
+publish is 1.22.0 because the stager is at 1.22.0, not because the MCP server has had breaking
+changes. Read `skill.md` for what the service can do. Every stager release also bumps `mcp`
+even when `mcp/` did not change, so the npm version list is not a history of this package.
+
+`mcp/package-lock.json`'s version field is not bumped by the release (only `package.json` is);
+that is cosmetic and `npm ci` still works. Do not "fix" it with an `npm install` mid-release.
 
 ## License
 
