@@ -21,8 +21,9 @@ asking us.
 - **Network:** `eip155:8453` (Base mainnet), asset = native USDC, scheme `exact`
   — **use `accepts[0].asset` verbatim** (compare case-insensitively).
 - **Max file size:** 100 MB · **Quote validity (`maxTimeoutSeconds`):** 600 s
-- **`filename`** is a **label** for the claim record (required, non-empty string; no
-  path semantics, not validated beyond presence) — it is cosmetic metadata in the claim.
+- **`filename`** is required (non-empty string, not validated beyond presence) — it is
+  **written into the pin-claim transaction on BCH and is permanently public**. Use a
+  neutral label or the content hash — never an internal path or a client name.
 
 ## ⚠️ Read this first: uploading publishes the file
 
@@ -63,12 +64,15 @@ amount   = max(usd, 0.01) USDC, rounded UP to 6 decimals
 | file size | mbUnits | sats | quoted USDC |
 |---|---|---|---|
 | 51,200 B (50 KB) | 1 | 5,700 | **0.011452** |
+| 1,000,001 B (just over 1 MB) | 2 | 11,400 | **0.022904** |
 | 1,200,000 B (1.2 MB) | 2 | 11,400 | **0.022904** |
 | 5,000,000 B (5 MB) | 5 | 28,500 | **0.057258** |
 
-So: **anything up to 1 MB is one unit — ~0.0114 USDC** (the 1-MB unit, not the 546-sat
-dust floor, is what binds below 1 MB; the 0.01 USDC minimum charge binds if BCH/USD
-drops enough that one unit prices under a cent). Note the distinction from the PSFFPP
+So: **anything up to 1,000,000 bytes is one unit — ~0.0114 USDC** (the 1-MB unit, not
+the 546-sat dust floor, is what binds below 1 MB; the 0.01 USDC minimum charge binds
+if BCH/USD drops below ~$160). **There is a 1 MB cliff:** `ceil(bytes/1e6)` means
+1,000,001 bytes bills as **two** units (double the price of exactly 1,000,000) —
+stage files just under 1 MB if the boundary matters to you. Note the distinction from the PSFFPP
 **CLI** (`file-stage-cli`), which bills in 100 KB units (ceil(satsPerMb/10) = 570 sats
 for a 45 KB file, paid in BCH). Same protocol, different billing granularity — the
 stager (x402/USDC) bills whole MB units; the 0.01 USDC minimum means both land near
@@ -97,7 +101,9 @@ calls, not file size — both are one unit at the floor.
    - **HTTP 202** (async path, the default): `{ success: true, claimPending: true, cid, paymentTxid }`
      — the USDC settlement happens with this response; the BCH pin claim continues
      in the background. Poll `GET /ipfs/claim-status/<cid>` until `status` is
-     `settled` (typically ~10–60 s) and read `claimTxid`.
+     `settled` (typically ~10–60 s) and read `claimTxid`. **`settled` means the
+     claim is on-chain — not that the bytes are pinned.** Confirm availability with
+     the fetch below (and `dataPinned` in pin-status) — see the three-check section.
 4. **Verify the receipt** — see the worked example below.
 
 ### Which chain is which (don't mix them up)
@@ -156,10 +162,14 @@ calls, not file size — both are one unit at the floor.
 
 Take the claim above (`0b0cb3f1be1147933deee62630df47cf08f82263a6cbbd7565a5a5c0e3b58f25`):
 
-1. Look it up on any BCH explorer / `POST https://free-bch.fullstack.cash/bch/txData`
-   with its txid.
-2. Decode the OP_RETURN: it is a `pinClaim` record carrying **`paymentTxid`
-   (`377dc990…`) + the CID** (`bafkreifiztp5…`) — proof that *this payment* bought
+1. Fetch the tx without an explorer:
+   `POST https://free-bch.fullstack.cash/bch/txData` with JSON `{"txids":["<txid>"]}`
+   → 200; `txData[0].vout[].scriptPubKey.hex` carries the raw OP_RETURN.
+   (Note the **plural** `txids` — a singular `txid` returns 422.)
+2. Decode the OP_RETURN (nulldata) output — it is exactly four pushes:
+   `0x00510000` (4-byte protocol marker) · `377dc990…5ca63f` (32-byte paymentTxid) ·
+   `bafkreifiztp5…ivwku4au` (CID, text) · `prod-canary.txt` (filename, text —
+   **permanently public**). That is the deterministic proof that *this payment* bought
    *this pin*.
 3. Confirm the claim transaction **spends the pool payment output** of `paymentTxid`
    (proof-of-burn): the funds are committed, not reversible.
@@ -223,7 +233,9 @@ loop.
   `{}`. If a proxy duplicates the header (two identical lines), decode the **first** one.
 - `amount` is in USDC atomic units (6 decimals): `10000` = 0.01 USDC.
 - The stager pays the BCH side from its own wallet — you never need BCH.
-- Small files hit the 0.01 USDC minimum; the quote in the 402 is authoritative.
+- Small files are billed as one whole megabyte (≈0.0114 USDC at current spot); the
+  0.01 USDC minimum only binds if BCH/USD falls below ~$160. The quote in the 402 is
+  authoritative.
 - Probe recipe (directory/monitoring use): `POST /ipfs/generatePinClaim` with an
   **empty JSON body** returns 402 with full payment metadata without staging anything.
   A valid body with an unstaged CID returns **409** (deliberate — see above). The
