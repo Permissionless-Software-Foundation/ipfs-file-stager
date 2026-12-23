@@ -224,7 +224,9 @@ service is still downloading the bytes: `pin-status` reports `dataPinned: false`
 attempt. On a real run (2026-12-23, 39 B, `bafkreidqtblk…`) `settled` was 20:46:12Z and
 `dataPinned: true` at 21:04:53Z — 18 minutes apart — and while the download was pending the
 gateway **hung (0 bytes, no 404)** rather than answering. Give a fetch a timeout, check
-`dataPinned` first, and retry after `nextRetryAt` instead of re-pinning.
+`dataPinned` first, and retry after `nextRetryAt` instead of re-pinning. (The MCP package
+exposes the same fields in snake_case: `data_pinned` / `download_tries` / `next_retry_at` /
+`valid_claim`; `valid_claim: null` means not evaluated yet — only `false` means rejected.)
 
 ## Failure and recovery semantics (idempotency)
 

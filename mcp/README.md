@@ -126,7 +126,12 @@ second stage in `availability`:
 ```
 
 So `claim: settled` + `data_pinned: false` means *claim done, download queued, retry at
-`next_retry_at`* — not a pin yet. `pin_file` also resolves the wallet before uploading:
+`next_retry_at`* — not a pin yet.
+
+Two null meanings, don't misread them: **`valid_claim: null` is "not evaluated yet"** (our
+own record still had `validClaim: null` after `dataPinned: true`; only `false` means the
+claim was rejected), and **`availability: null` is "the pin-service lookup failed"** — the
+raw `pin` field carries the error, retry; it says nothing about the pin or the CID. `pin_file` also resolves the wallet before uploading:
 upload publishes the bytes irreversibly, so a missing key now fails with
 `no wallet key at <path> … nothing was uploaded or paid` instead of publishing first.
 

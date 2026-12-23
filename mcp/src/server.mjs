@@ -293,7 +293,7 @@ server.tool(
 
 server.tool(
   'pin_status',
-  'Report the state of a CID in both stages: the claim (claim-status: pending/settled + claimTxid) and availability (pin-status: data_pinned, download_tries, file_size, next_retry_at). Settled only means the claim is on-chain — the pin service downloads the bytes afterwards (a failed download retries after ~10 minutes). Read-only and free.',
+  'Report the state of a CID in both stages: the claim (claim-status: pending/settled + claimTxid) and availability (pin-status: data_pinned, download_tries, file_size, next_retry_at, valid_claim). Settled only means the claim is on-chain — the pin service downloads the bytes afterwards (a failed download retries after ~10 minutes). valid_claim null = not yet evaluated (only false means rejected); availability null = the pin-service lookup failed — see pin for the error and retry, it says nothing about the pin. Read-only and free.',
   { cid: z.string().describe('IPFS CID to look up.') },
   async ({ cid }) => {
     const claim = await claimStatus(cid)
@@ -321,7 +321,7 @@ server.tool(
       availability,
       pin,
       retrieval_url: retrievalUrl(cid),
-      note: 'two stages: claim settled means the claim is on-chain; availability is the pin service downloading the bytes — data_pinned false with next_retry_at means it is queued/retrying (a failed download backs off ~10 min), and the gateway may hang without bytes until it succeeds. A fetch + sha256 is the only proof.'
+      note: 'two stages: claim settled means the claim is on-chain; availability is the pin service downloading the bytes — data_pinned false with next_retry_at means it is queued/retrying (a failed download backs off ~10 min), and the gateway may hang without bytes until it succeeds. valid_claim null = not evaluated yet, only false = rejected; availability null = pin-status lookup failed (see pin). A fetch + sha256 is the only proof.'
     }
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
   }
