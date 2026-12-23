@@ -19,7 +19,7 @@ asking us.
   402 of *your* request.
 - **Paid route:** `POST /ipfs/generatePinClaim` (JSON: `{ "cid": "...", "filename": "..." }`)
 - **Free route:** `POST /ipfs/upload` (multipart, field `file`) → `{ "success": true, "cid": "..." }`
-- **Receipt status:** `GET /ipfs/claim-status/<cid>`
+- **Receipt status:** `GET /ipfs/claim-status/<cid>` — x402-ledger pins only. A pin made through the **BCH rail** (the CLI / psffpp library, paid in sats) has no record here: `404` means "no x402 ledger record for this CID", not "this pin does not exist" — check a BCH explorer for a BCH-rail claim.
 - **Network:** `eip155:8453` (Base mainnet), asset = native USDC, scheme `exact`
   — **use `accepts[0].asset` verbatim** (compare case-insensitively).
 - **Max file size:** 100 MB · **Quote validity (`maxTimeoutSeconds`):** 600 s

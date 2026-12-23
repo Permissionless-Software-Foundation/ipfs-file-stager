@@ -1,0 +1,233 @@
+#!/usr/bin/env node
+/* eslint-disable camelcase -- MCP tool parameter names are snake_case in the public schema */
+/**
+ * psffpp-x402-mcp — MCP server for pinning files to PSFFPP through an x402
+ * (USDC on Base) file-hosting endpoint.
+ *
+ * Two tools, deliberately:
+ *   pin_file    upload -> 402 quote -> pay -> 202 claim -> poll claim-status
+ *   pin_status  claim state, pin availability and the retrieval URL for a CID
+ *
+ * Semantics live in ../../skill.md of the service this talks to. If the two
+ * ever disagree, skill.md wins: it is the document a directory reviewer reads.
+ *
+ * ── Environment ────────────────────────────────────────────────────────────
+ *   PSFFPP_X402_BASE_URL   default https://file-hosting.cashstack.nl
+ *   X402_KEY_FILE          path to a 0600 file holding the EVM private key
+ *   X402_PRIVATE_KEY       alternatively, the key itself (env)
+ *   X402_MAX_ATOMIC        refuse to pay more than this (default 20000 = $0.02)
+ *   X402_NETWORK           default eip155:8453 (Base mainnet)
+ *
+ * The server never prints the key and never pays above the cap. Files are
+ * PUBLIC the moment upload returns a CID — payment buys pinning, not
+ * confidentiality.
+ */
+import { readFile } from 'node:fs/promises'
+import { basename, resolve } from 'node:path'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { z } from 'zod'
+import { x402Client as X402Client, x402HTTPClient as X402HTTPClient } from '@x402/core/client'
+import { registerExactEvmScheme } from '@x402/evm/exact/client'
+import { privateKeyToAccount } from 'viem/accounts'
+
+const BASE_URL = (process.env.PSFFPP_X402_BASE_URL || 'https://file-hosting.cashstack.nl').replace(/\/+$/, '')
+const NETWORK = process.env.X402_NETWORK || 'eip155:8453'
+const MAX_ATOMIC = BigInt(process.env.X402_MAX_ATOMIC || '20000')
+const POLL_MS = Number(process.env.PSFFPP_POLL_MS || 2000)
+const POLL_TRIES = Number(process.env.PSFFPP_POLL_TRIES || 90)
+
+// ── wallet ──────────────────────────────────────────────────────────────────
+let _payer = null
+async function payer () {
+  if (_payer) return _payer
+  let key = process.env.X402_PRIVATE_KEY
+  if (!key) {
+    const file = process.env.X402_KEY_FILE || `${process.env.HOME}/.config/psffpp-x402/key`
+    key = (await readFile(file, 'utf8')).trim()
+  }
+  if (!key) throw new Error('no EVM key: set X402_KEY_FILE or X402_PRIVATE_KEY')
+  const account = privateKeyToAccount(key.startsWith('0x') ? key : `0x${key}`)
+  const core = new X402Client()
+  registerExactEvmScheme(core, { signer: account })
+  _payer = { address: account.address, http: new X402HTTPClient(core) }
+  return _payer
+}
+
+// ── http helpers ───────────────────────────────────────────────────────────
+async function upload (bytes, filename) {
+  const form = new FormData()
+  form.append('file', new Blob([bytes], { type: 'application/octet-stream' }), filename)
+  const res = await fetch(`${BASE_URL}/ipfs/upload`, { method: 'POST', body: form })
+  const text = await res.text()
+  let json = null
+  try { json = JSON.parse(text) } catch { /* non-JSON */ }
+  if (!res.ok || !json?.cid) {
+    throw new Error(`upload failed: HTTP ${res.status} ${text.slice(0, 300)}`)
+  }
+  return json.cid
+}
+
+async function quote (cid, filename, sizeInMb) {
+  const body = JSON.stringify(sizeInMb ? { cid, filename, sizeInMb } : { cid, filename })
+  const res = await fetch(`${BASE_URL}/ipfs/generatePinClaim`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body
+  })
+  const text = await res.text()
+  const header = res.headers.get('payment-required')
+
+  if (res.status === 402 && header) {
+    const required = JSON.parse(Buffer.from(header, 'base64').toString('utf8'))
+    const accept = (required.accepts || [])[0] || {}
+    return { status: res.status, required, accept, text }
+  }
+
+  let json = null
+  try { json = JSON.parse(text) } catch { /* non-JSON */ }
+  return { status: res.status, json, text }
+}
+
+async function payAndClaim (cid, filename, required) {
+  const { http } = await payer()
+  // Narrow to the single selected accept so the client signs exactly that one.
+  const accept = (required.accepts || [])[0]
+  if (!accept) throw new Error('402 carried no accepts[] entry')
+  const payment = await http.createPaymentPayload({ ...required, accepts: [accept] })
+  const headers = http.encodePaymentSignatureHeader(payment)
+
+  const res = await fetch(`${BASE_URL}/ipfs/generatePinClaim`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ cid, filename })
+  })
+  const text = await res.text()
+  let json = null
+  try { json = JSON.parse(text) } catch { /* non-JSON */ }
+
+  const settleHeader = res.headers.get('payment-response')
+  let settlement = null
+  if (settleHeader) {
+    try { settlement = JSON.parse(Buffer.from(settleHeader, 'base64').toString('utf8')) } catch { settlement = settleHeader }
+  }
+
+  if (res.status !== 200 && res.status !== 202) {
+    throw new Error(`paid request failed: HTTP ${res.status} ${text.slice(0, 400)}`)
+  }
+  return { status: res.status, body: json, settlement }
+}
+
+async function claimStatus (cid) {
+  const res = await fetch(`${BASE_URL}/ipfs/claim-status/${encodeURIComponent(cid)}`)
+  if (res.status === 404) return { status: 'not_found' }
+  const text = await res.text()
+  try { return JSON.parse(text) } catch { return { status: 'unparsed', body: text.slice(0, 300) } }
+}
+
+async function waitForClaim (cid) {
+  for (let i = 0; i < POLL_TRIES; i++) {
+    const state = await claimStatus(cid)
+    if (state.status && state.status !== 'not_found' && state.status !== 'pending') return state
+    await new Promise(resolve => setTimeout(resolve, POLL_MS))
+  }
+  return await claimStatus(cid)
+}
+
+// ── tools ──────────────────────────────────────────────────────────────────
+const server = new McpServer({ name: 'psffpp-x402', version: '0.1.0' })
+
+const PUBLIC_NOTE =
+  'Uploads are PUBLIC and irreversible the moment a CID is returned; payment buys pinning, not confidentiality. ' +
+  'A pin claim commits to at least one year of storage per claim.'
+
+server.tool(
+  'pin_file',
+  'Pin a file to PSFFPP via an x402 (USDC on Base) endpoint, and return the on-chain receipt. ' +
+  'Flow: upload -> 402 quote -> pay -> 202 claimPending -> poll claim-status. ' +
+  'The receipt is a BCH claim transaction whose OP_RETURN carries the payment txid and the CID, ' +
+  'verifiable on any BCH explorer without contacting the operator. ' +
+  PUBLIC_NOTE,
+  {
+    path: z.string().optional().describe('Absolute path of a local file to pin.'),
+    content_base64: z.string().optional().describe('File bytes as base64, for callers with no filesystem access.'),
+    filename: z.string().optional().describe('Label recorded in the claim and published on-chain permanently. Use a neutral label or a hash, never an internal path or client name.'),
+    max_atomic: z.string().optional().describe('Hard cap in USDC atomic units (1e-6). Defaults to X402_MAX_ATOMIC (20000 = $0.02).')
+  },
+  async ({ path, content_base64, filename, max_atomic }) => {
+    const bytes = content_base64
+      ? Buffer.from(content_base64, 'base64')
+      : await readFile(resolve(path || ''))
+    const label = filename || (path ? basename(path) : 'blob.bin')
+    const cap = BigInt(max_atomic || MAX_ATOMIC.toString())
+
+    const cid = await upload(bytes, label)
+    const q = await quote(cid, label)
+    if (q.status !== 402 || !q.required) {
+      throw new Error(`expected 402 with payment terms, got HTTP ${q.status}: ${q.text?.slice(0, 300)}`)
+    }
+    const amount = BigInt(q.accept.amount || '0')
+    if (amount > cap) {
+      throw new Error(`quote ${amount} atomic exceeds cap ${cap}; nothing was paid and nothing was claimed`)
+    }
+
+    const paid = await payAndClaim(cid, label, q.required)
+    const claim = await waitForClaim(cid)
+
+    const result = {
+      cid,
+      filename: label,
+      bytes: bytes.length,
+      paid_atomic: amount.toString(),
+      paid_usdc: (Number(amount) / 1e6).toFixed(6),
+      settlement: paid.settlement,
+      claim_pending: Boolean(paid.body?.claimPending),
+      payment_txid: paid.body?.paymentTxid || claim.paymentTxid || null,
+      claim_txid: paid.body?.claimTxid || claim.claimTxid || null,
+      claim_status: claim.status || null,
+      claim_pending_reason: claim.status === 'pending' ? 'claim broadcast, not yet mined (BCH blocks average ~10 minutes)' : undefined,
+      retrieval_url: `${BASE_URL}/ipfs/download/${cid}`,
+      verify: 'claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output',
+      note: 'a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check'
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }
+  }
+)
+
+server.tool(
+  'pin_status',
+  'Report the claim state for a CID: whether the pin claim exists, its BCH claim txid, whether the data is pinned, and the retrieval URL. Read-only and free.',
+  { cid: z.string().describe('IPFS CID to look up.') },
+  async ({ cid }) => {
+    const claim = await claimStatus(cid)
+    let pin = null
+    if (process.env.PSFFPP_PIN_SERVICE_URL) {
+      try {
+        const res = await fetch(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`)
+        pin = res.ok ? await res.json() : { http_status: res.status }
+      } catch (e) { pin = { error: String(e.message || e) } }
+    }
+    const out = {
+      cid,
+      claim,
+      pin,
+      retrieval_url: `${BASE_URL}/ipfs/download/${cid}`,
+      note: 'claim settled means the claim is on-chain; availability is proven only by fetching and hashing the bytes'
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
+  }
+)
+
+// ── run ────────────────────────────────────────────────────────────────────
+async function main () {
+  const transport = new StdioServerTransport()
+  await server.connect(transport)
+  const p = await payer().catch(() => null)
+  console.error(`psffpp-x402-mcp: base=${BASE_URL} network=${NETWORK} cap=${MAX_ATOMIC} atomic payer=${p ? p.address : 'KEY MISSING'}`)
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((e) => { console.error('fatal:', e.message); process.exit(1) })
+}
+
+export { upload, quote, payAndClaim, claimStatus, waitForClaim }

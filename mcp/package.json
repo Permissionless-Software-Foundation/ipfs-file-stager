@@ -1,0 +1,42 @@
+{
+  "name": "psffpp-x402-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for pinning files to PSFFPP through an x402 (USDC on Base) file-hosting endpoint, with an on-chain BCH receipt.",
+  "type": "module",
+  "bin": {
+    "psffpp-x402-mcp": "src/server.mjs"
+  },
+  "main": "src/server.mjs",
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "smoke": "node test/smoke.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "x402",
+    "psffpp",
+    "ipfs",
+    "pinning",
+    "base",
+    "usdc",
+    "bitcoin-cash",
+    "agents"
+  ],
+  "license": "MIT",
+  "repository": "Permissionless-Software-Foundation/ipfs-file-stager",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@x402/core": "2.6.0",
+    "@x402/evm": "2.6.0",
+    "viem": "^2.21.0",
+    "zod": "^3.23.8"
+  }
+}

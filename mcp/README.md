@@ -1,0 +1,113 @@
+# psffpp-x402-mcp
+
+An MCP server that pins files to [PSFFPP](https://psffpp.com) through an x402 file-hosting
+endpoint, paying per call in **USDC on Base**, and returns the on-chain receipt.
+
+```
+pin_file    upload → 402 quote → pay → 202 claimPending → poll claim-status
+pin_status  claim state, whether the data is pinned, retrieval URL
+```
+
+Two tools, deliberately. Everything else a caller might want (listing pins, renewing,
+replicating) is a service feature, not a tool.
+
+## ⚠️ Read this first
+
+**Uploading publishes the file before any payment.** The moment `pin_file` returns a CID,
+the bytes are retrievable (`GET /ipfs/download/<cid>`, and any IPFS gateway). Payment buys
+**pinning** — durable replication plus an on-chain claim — not confidentiality. Uploads are
+also **irreversible**: content-addressed and cached by gateways, so deleting your copy does
+not unpublish it. Never pin secrets, keys or private documents.
+
+The `filename` argument is written into the pin claim and is **permanently public on
+Bitcoin Cash**. Use a neutral label or a content hash, never an internal path or a client
+name.
+
+## Install
+
+```bash
+npx psffpp-x402-mcp          # once published
+# or from a checkout of this repo:
+node mcp/src/server.mjs
+```
+
+Requirements: Node 20+, a Base wallet holding enough USDC for the call (a pin is one
+cent and up at today's prices — quote is authoritative).
+
+## Configure
+
+| variable | meaning |
+|---|---|
+| `X402_KEY_FILE` | path to a 0600 file holding the EVM private key (default `~/.config/psffpp-x402/key`) |
+| `X402_PRIVATE_KEY` | alternative to the file; prefer the file so the key never lands in a process list |
+| `X402_MAX_ATOMIC` | hard cap per call in USDC atomic units (default `20000` = $0.02). `pin_file` refuses to pay above it |
+| `PSFFPP_X402_BASE_URL` | endpoint base, default `https://file-hosting.cashstack.nl` |
+| `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
+| `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
+
+The server never prints the key. It pays with the same `@x402/core` client the reference
+client in `../examples/x402-pin-client.mjs` uses, and it will not exceed the cap for any
+reason — a tool that can silently spend is a different risk class.
+
+## Wire it into a client
+
+```json
+{
+  "mcpServers": {
+    "psffpp": {
+      "command": "npx",
+      "args": ["psffpp-x402-mcp"],
+      "env": { "X402_KEY_FILE": "/home/you/.config/x402/base.key", "X402_MAX_ATOMIC": "20000" }
+    }
+  }
+}
+```
+
+## What `pin_file` returns
+
+```json
+{
+  "cid": "bafkreicthel4vsgxgw4ofjjpc2fdske5rqszzbqaghssxg73kfzi7lcpgi",
+  "filename": "mcp-smoke.txt",
+  "bytes": 74,
+  "paid_atomic": "10000",
+  "paid_usdc": "0.010000",
+  "settlement": { "network": "eip155:8453", "payer": "0xCaC9…9Aaf3", "success": true,
+                  "transaction": "0xef51ef826c2a50c072f81dafabf732b3eea0057e1997451730cbd220d2db6975" },
+  "claim_pending": true,
+  "payment_txid": "41ff6bd65a6a120bc924804e4fe29a8523168acc3f8818ed9b85786bc178adfd",
+  "claim_txid": null,
+  "claim_status": "pending",
+  "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes)",
+  "retrieval_url": "https://file-hosting.cashstack.nl/ipfs/download/bafkreic…",
+  "verify": "claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output",
+  "note": "a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check"
+}
+```
+
+That is a real response from the smoke test on 2026-12-23, not a mock: `pin_status` for the
+same CID reports the claim broadcast while it is still unconfirmed, which is the honest
+state — see `../skill.md`, which is the source of truth for every field and every failure
+mode (the 409 unstaged case, the post-payment recovery path, the one-year term).
+
+## Three checks, don't collapse them
+
+- **Claim for term** — the claim transaction, verifiable on a BCH explorer, permanent.
+- **Fetch for availability** — `GET /ipfs/download/<cid>` returns the bytes, or it doesn't.
+- **sha256 for integrity** — hash what you fetched against what you uploaded.
+
+A receipt is not proof of availability, and a fetch is not proof of a pin.
+
+## Tests
+
+```bash
+npm run smoke                      # read-only: claim state for a known CID
+node test/smoke.mjs pin            # live: uploads ~70 bytes and pays the quote (costs ~$0.01)
+```
+
+The smoke test spends real money when you run the `pin` mode. That is intentional — a
+mock of a payment flow proves nothing — but be aware of it in CI.
+
+## License
+
+MIT, same as the stager it ships beside.
