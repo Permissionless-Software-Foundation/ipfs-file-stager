@@ -213,19 +213,28 @@ receipt proves the **claim and its term**. Three separate checks:
 
 - **Claim for term** — the claim tx above (on-chain, permanent record).
 - **Fetch for availability** — `GET https://free-bch.fullstack.cash/ipfs/download/<cid>`
-  (consumer instance, or any IPFS gateway) returns the bytes.
+  (consumer instance, or any IPFS gateway) returns the bytes. This proves retrievability
+  from *that* endpoint, not durability — the staging node can serve the bytes before any
+  pin exists.
 - **sha256 for integrity** — hash the fetched bytes and compare with the sha256 of what
   you uploaded; equal = the same bytes.
 
 **Claim settled is not the same as available — the pin has two stages.** The claim
 transaction can be on-chain (`claim-status: settled`, `claimTxid` mined) while the pin
 service is still downloading the bytes: `pin-status` reports `dataPinned: false` with
-`downloadTries` and `nextRetryAt`. A failed download backs off ~10 minutes before the next
-attempt. On a real run (2026-12-23, 39 B, `bafkreidqtblk…`) `settled` was 20:46:12Z and
-`dataPinned: true` at 21:04:53Z — 18 minutes apart — and while the download was pending the
-gateway **hung (0 bytes, no 404)** rather than answering. Give a fetch a timeout, check
-`dataPinned` first, and retry after `nextRetryAt` instead of re-pinning. (The MCP package
-exposes the same fields in snake_case: `data_pinned` / `download_tries` / `next_retry_at` /
+`downloadTries` and `nextRetryAt`. The clean path is typically **a few minutes** (2026-12-23,
+39 B: `dataPinned: true` ~4 min after upload, `downloadTries: 0`); if the first download
+fails, add a **~10-minute backoff** (the same day another 39 B pin took 18 minutes from
+`settled` to `dataPinned`, `downloadTries: 1`).
+
+**Fetchability and pin state are separate observations.** The consumer can serve the bytes
+from the staging node *before* any pin exists, and the same endpoint can hang (0 bytes, no
+404) *after* the claim has settled. So a successful fetch does not prove a pin, and a
+hanging fetch does not prove its absence. Only `dataPinned: true` in the pin record — or
+`availability.data_pinned` from the MCP tool — proves the pin; a fetch proves retrievability
+from *that* endpoint, not durability. Give fetches a timeout, check `dataPinned` before
+fetching, and retry after `nextRetryAt` rather than re-pinning. (The MCP package exposes the
+same fields in snake_case: `data_pinned` / `download_tries` / `next_retry_at` /
 `valid_claim`; `valid_claim: null` means not evaluated yet — only `false` means rejected.)
 
 ## Failure and recovery semantics (idempotency)

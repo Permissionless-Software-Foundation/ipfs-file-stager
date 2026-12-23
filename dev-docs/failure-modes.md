@@ -42,15 +42,22 @@ last state it saw — the `claim_pending_reason` says so.
 hangs (0 bytes, not a 404).
 
 **Why:** the claim transaction being on-chain only proves the *claim*. The pin service
-then **downloads the bytes** in a second stage. If that download fails, it backs off
-~10 minutes before the next attempt (`nextRetryAt`). On 2026-12-23 a 39-byte pin took
-**18 minutes** from `settled` (20:46:12Z) to `dataPinned: true` (21:04:53Z), with a failed
-download in between (`downloadTries: 1`, `nextRetryAt` 10 min later).
+then **downloads the bytes** in a second stage. Two 2026-12-23 runs bound the timing: the
+clean path was **~4 minutes** (`dataPinned: true` ~4 min after upload, `downloadTries: 0`);
+when the first download failed it was **18 minutes** from `settled` (20:46:12Z) to
+`dataPinned: true` (21:04:53Z) with a ~10-minute backoff (`downloadTries: 1`,
+`nextRetryAt` 10 min later).
+
+**And it cuts both ways — fetchability and pin state are separate observations.** The
+consumer can serve the bytes from the staging node **before any pin exists** (observed at
+T+~2 min on the 1.22.2 run while the pin record still said nothing), and the same endpoint
+can **hang with 0 bytes after a claim has settled** (the 1.22.1 run). So a successful fetch
+does not prove a pin, and a hanging fetch does not prove its absence.
 
 **Do:** check `pin-status` (`dataPinned`, `downloadTries`, `nextRetryAt`, `fileSize`) before
-fetching, and give the fetch a timeout while the download is pending. Wait for
-`nextRetryAt` rather than re-pinning. The only proof of availability is a successful
-fetch + matching sha256.
+fetching, give the fetch a timeout while the download is pending, and wait for `nextRetryAt`
+rather than re-pinning. Only `dataPinned: true` proves the pin; a fetch proves
+retrievability from *that* endpoint, not durability.
 
 ## 4. A 404 can mean "that route isn't here"
 
@@ -100,3 +107,22 @@ irreversibly) and only then fails on the payment step.
 
 **Do:** resolve the payer *before* uploading. The MCP server now calls `payer()` before
 `upload()` and reports `no wallet key at <path> … nothing was uploaded or paid`.
+
+## 8. npm registry visibility lags a few minutes after publish (not an approval gate)
+
+**Symptom:** right after Jenkins publishes a new version of `psffpp-x402-mcp`, `npm view`
+(or the registry) still shows the previous version as `dist-tags.latest` — or, for a brand
+new package name, only `0.0.0-stage` ("Temporary package placeholder for staged
+publishing") with the CLI message "Your package is being processed and may take a few
+minutes to become available".
+
+**Why:** npm processes new publishes asynchronously. Measured 2026-12-23 (Jenkins publish →
+registry availability): **+5:09** (1.22.0), **+3:09** (1.22.1), **+1:37** (1.22.2), with
+`latest` moving on its own. The `0.0.0-stage` placeholder is part of that processing — it is
+**not** the opt-in `npm stage publish` approval flow (which does need a maintainer's 2FA
+approval). "npm publishes are instant" and "npm publishes need a human" are both wrong.
+
+**Do:** wait a few minutes and re-check. Gate on **`dist-tags.latest == <version>`** (plus
+`versions` containing it) — not on `npm view <pkg> version`, which can report the new
+version while `latest` still resolves to the placeholder. npm's local cache can also serve a
+stale packument briefly; `--prefer-online` refreshes it.
