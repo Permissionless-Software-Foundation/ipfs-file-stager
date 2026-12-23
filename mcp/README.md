@@ -14,7 +14,7 @@ replicating) is a service feature, not a tool.
 ## ⚠️ Read this first
 
 **Uploading publishes the file before any payment.** The moment `pin_file` returns a CID,
-the bytes are retrievable (`GET /ipfs/download/<cid>`, and any IPFS gateway). Payment buys
+the bytes are retrievable (`GET /ipfs/download/<cid>` on the consumer instance, and any IPFS gateway). Payment buys
 **pinning** — durable replication plus an on-chain claim — not confidentiality. Uploads are
 also **irreversible**: content-addressed and cached by gateways, so deleting your copy does
 not unpublish it. Never pin secrets, keys or private documents.
@@ -42,6 +42,7 @@ cent and up at today's prices — quote is authoritative).
 | `X402_PRIVATE_KEY` | alternative to the file; prefer the file so the key never lands in a process list |
 | `X402_MAX_ATOMIC` | hard cap per call in USDC atomic units (default `20000` = $0.02). `pin_file` refuses to pay above it |
 | `PSFFPP_X402_BASE_URL` | endpoint base, default `https://file-hosting.cashstack.nl` |
+| `PSFFPP_RETRIEVAL_BASE_URL` | consumer instance used for `retrieval_url` (`GET <base>/ipfs/download/<cid>`); default `https://free-bch.fullstack.cash` |
 | `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
 | `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
 
@@ -85,7 +86,7 @@ at the top of `src/server.mjs` exists for that reason and must not be "fixed" by
   "claim_txid": null,
   "claim_status": "pending",
   "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes)",
-  "retrieval_url": "https://file-hosting.cashstack.nl/ipfs/download/bafkreic…",
+  "retrieval_url": "https://free-bch.fullstack.cash/ipfs/download/bafkreic…",
   "verify": "claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output",
   "note": "a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check"
 }
@@ -99,7 +100,7 @@ mode (the 409 unstaged case, the post-payment recovery path, the one-year term).
 ## Three checks, don't collapse them
 
 - **Claim for term** — the claim transaction, verifiable on a BCH explorer, permanent.
-- **Fetch for availability** — `GET /ipfs/download/<cid>` returns the bytes, or it doesn't.
+- **Fetch for availability** — `GET /ipfs/download/<cid>` on the consumer instance (`PSFFPP_RETRIEVAL_BASE_URL`) or any IPFS gateway returns the bytes, or it doesn't.
 - **sha256 for integrity** — hash what you fetched against what you uploaded.
 
 A receipt is not proof of availability, and a fetch is not proof of a pin.

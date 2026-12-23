@@ -13,6 +13,8 @@
  *
  * ── Environment ────────────────────────────────────────────────────────────
  *   PSFFPP_X402_BASE_URL   default https://file-hosting.cashstack.nl
+ *   PSFFPP_RETRIEVAL_BASE_URL  base of the consumer instance that serves
+ *                          GET /ipfs/download/<cid> (default https://free-bch.fullstack.cash)
  *   X402_KEY_FILE          path to a 0600 file holding the EVM private key
  *   X402_PRIVATE_KEY       alternatively, the key itself (env)
  *   X402_MAX_ATOMIC        refuse to pay more than this (default 20000 = $0.02)
@@ -32,6 +34,9 @@ import { registerExactEvmScheme } from '@x402/evm/exact/client'
 import { privateKeyToAccount } from 'viem/accounts'
 
 const BASE_URL = (process.env.PSFFPP_X402_BASE_URL || 'https://file-hosting.cashstack.nl').replace(/\/+$/, '')
+// The x402 stager has no download route; the consumer instance serves /ipfs/download/<cid>.
+const RETRIEVAL_BASE = (process.env.PSFFPP_RETRIEVAL_BASE_URL || 'https://free-bch.fullstack.cash').replace(/\/+$/, '')
+const retrievalUrl = (cid) => `${RETRIEVAL_BASE}/ipfs/download/${cid}`
 const NETWORK = process.env.X402_NETWORK || 'eip155:8453'
 const MAX_ATOMIC = BigInt(process.env.X402_MAX_ATOMIC || '20000')
 const POLL_MS = Number(process.env.PSFFPP_POLL_MS || 2000)
@@ -172,12 +177,41 @@ server.tool(
       throw new Error(`quote ${amount} atomic exceeds cap ${cap}; nothing was paid and nothing was claimed`)
     }
 
-    const paid = await payAndClaim(cid, label, q.required)
-    const claim = await waitForClaim(cid)
+    let paid
+    try {
+      paid = await payAndClaim(cid, label, q.required)
+    } catch (e) {
+      // The upload succeeded and the payment may have settled (e.g. a gateway timeout
+      // after broadcast). Never let the caller lose the CID and pay a second time.
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            cid,
+            filename: label,
+            bytes: bytes.length,
+            paid_atomic: amount.toString(),
+            payment_state: 'unknown',
+            error: String(e.message || e),
+            retrieval_url: retrievalUrl(cid),
+            note: 'the upload succeeded and the payment may have settled — call pin_status for this CID before retrying; do not pin again'
+          }, null, 2)
+        }]
+      }
+    }
+
+    let claim
+    try {
+      claim = await waitForClaim(cid)
+    } catch (e) {
+      claim = { status: 'unknown', error: String(e.message || e) }
+    }
 
     let claimPendingReason
     if (claim.status === 'pending') {
       claimPendingReason = 'claim broadcast, not yet mined (BCH blocks average ~10 minutes)'
+    } else if (claim.status === 'unknown') {
+      claimPendingReason = `the payment was accepted but the claim-status lookup failed (${claim.error}) — call pin_status for this CID; do not pin again`
     } else if (paid.body?.claimPending && claim.status === 'not_found') {
       claimPendingReason = 'the payment was accepted (202) but the ledger has no record yet — re-check with pin_status in a minute'
     }
@@ -194,7 +228,7 @@ server.tool(
       claim_txid: paid.body?.claimTxid || claim.claimTxid || null,
       claim_status: claim.status || null,
       claim_pending_reason: claimPendingReason,
-      retrieval_url: `${BASE_URL}/ipfs/download/${cid}`,
+      retrieval_url: retrievalUrl(cid),
       verify: 'claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output',
       note: 'a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check'
     }
@@ -219,7 +253,7 @@ server.tool(
       cid,
       claim,
       pin,
-      retrieval_url: `${BASE_URL}/ipfs/download/${cid}`,
+      retrieval_url: retrievalUrl(cid),
       note: 'claim settled means the claim is on-chain; availability is proven only by fetching and hashing the bytes'
     }
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
