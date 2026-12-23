@@ -43,12 +43,23 @@ cent and up at today's prices — quote is authoritative).
 | `X402_MAX_ATOMIC` | hard cap per call in USDC atomic units (default `20000` = $0.02). `pin_file` refuses to pay above it |
 | `PSFFPP_X402_BASE_URL` | endpoint base, default `https://file-hosting.cashstack.nl` |
 | `PSFFPP_RETRIEVAL_BASE_URL` | consumer instance used for `retrieval_url` (`GET <base>/ipfs/download/<cid>`); default `https://free-bch.fullstack.cash` |
+| `PSFFPP_UPLOAD_TIMEOUT_MS` | request deadline for `POST /ipfs/upload` (default `60000`) |
+| `PSFFPP_QUOTE_TIMEOUT_MS` | request deadline for the unpaid 402 quote (default `30000`) |
+| `PSFFPP_PAY_TIMEOUT_MS` | request deadline for the paid POST (default `120000` — cold paid calls run ~1 min) |
+| `PSFFPP_CLAIM_STATUS_TIMEOUT_MS` | request deadline for each claim-status lookup (default `15000`) |
+| `PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS` | consecutive claim-status lookup errors tolerated while polling before reporting `claim_status: "unknown"` (default `3`) |
 | `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
 | `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
 
 The server never prints the key. It pays with the same `@x402/core` client the reference
 client in `../examples/x402-pin-client.mjs` uses, and it will not exceed the cap for any
 reason — a tool that can silently spend is a different risk class.
+
+Every request has an explicit deadline (Node's `fetch` defaults to 300 s, which would let a
+wedged upstream stall a tool call for minutes). An upload or quote timeout throws before any
+payment — safe to retry. A **paid POST** timeout is different: the tool returns
+`payment_state: "unknown"` with the CID and tells the caller to check `pin_status` before
+retrying (never pin again blindly).
 
 ## Wire it into a client
 
@@ -85,7 +96,7 @@ at the top of `src/server.mjs` exists for that reason and must not be "fixed" by
   "payment_txid": "41ff6bd65a6a120bc924804e4fe29a8523168acc3f8818ed9b85786bc178adfd",
   "claim_txid": null,
   "claim_status": "pending",
-  "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes)",
+  "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes, but a 30–40 minute gap happens; keep polling)",
   "retrieval_url": "https://free-bch.fullstack.cash/ipfs/download/bafkreic…",
   "verify": "claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output",
   "note": "a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check"
