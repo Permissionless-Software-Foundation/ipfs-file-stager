@@ -51,7 +51,7 @@ function makePaymentRequired (overrides = {}) {
         amount: '15000',
         asset: USDC_BASE,
         payTo: PAY_TO,
-        maxTimeoutSeconds: 120,
+        maxTimeoutSeconds: 600,
         extra: { name: 'USD Coin', version: '2' }
       }
     ],
@@ -393,7 +393,7 @@ describe('#x402 pin client (examples/x402-pin-client.mjs)', () => {
             amount: '15000',
             asset: USDC_BASE,
             payTo: PAY_TO,
-            maxTimeoutSeconds: 120,
+            maxTimeoutSeconds: 600,
             extra: {}
           }
         ]
@@ -420,7 +420,7 @@ describe('#x402 pin client (examples/x402-pin-client.mjs)', () => {
             amount: '15000',
             asset: '0x' + '0'.repeat(40),
             payTo: PAY_TO,
-            maxTimeoutSeconds: 120,
+            maxTimeoutSeconds: 600,
             extra: {}
           }
         ]

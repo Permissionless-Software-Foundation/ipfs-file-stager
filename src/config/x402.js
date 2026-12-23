@@ -21,7 +21,9 @@ import { createCidSizeResolver, readUseCases } from '../lib/x402/cid-size-resolv
 import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 
 const DEFAULT_DESCRIPTION = 'Access to protected ipfs-file-stager resources'
-const DEFAULT_TIMEOUT_SECONDS = 120
+// Matches the nginx proxy timeout (600s): the sync fallback worst case is
+// ~475s, while the async 202 path completes in ~17s.
+const DEFAULT_TIMEOUT_SECONDS = 600
 
 // Canonical Base USDC contracts, used only when X402_USDC_ASSET is unset. The
 // price returned by DynamicPrice carries an explicit AssetAmount, so a wrong
