@@ -155,9 +155,10 @@ server.tool(
     max_atomic: z.string().optional().describe('Hard cap in USDC atomic units (1e-6). Defaults to X402_MAX_ATOMIC (20000 = $0.02).')
   },
   async ({ path, content_base64, filename, max_atomic }) => {
+    if (!content_base64 && !path) throw new Error('give either path or content_base64')
     const bytes = content_base64
       ? Buffer.from(content_base64, 'base64')
-      : await readFile(resolve(path || ''))
+      : await readFile(resolve(path))
     const label = filename || (path ? basename(path) : 'blob.bin')
     const cap = BigInt(max_atomic || MAX_ATOMIC.toString())
 
@@ -174,6 +175,13 @@ server.tool(
     const paid = await payAndClaim(cid, label, q.required)
     const claim = await waitForClaim(cid)
 
+    let claimPendingReason
+    if (claim.status === 'pending') {
+      claimPendingReason = 'claim broadcast, not yet mined (BCH blocks average ~10 minutes)'
+    } else if (paid.body?.claimPending && claim.status === 'not_found') {
+      claimPendingReason = 'the payment was accepted (202) but the ledger has no record yet — re-check with pin_status in a minute'
+    }
+
     const result = {
       cid,
       filename: label,
@@ -185,7 +193,7 @@ server.tool(
       payment_txid: paid.body?.paymentTxid || claim.paymentTxid || null,
       claim_txid: paid.body?.claimTxid || claim.claimTxid || null,
       claim_status: claim.status || null,
-      claim_pending_reason: claim.status === 'pending' ? 'claim broadcast, not yet mined (BCH blocks average ~10 minutes)' : undefined,
+      claim_pending_reason: claimPendingReason,
       retrieval_url: `${BASE_URL}/ipfs/download/${cid}`,
       verify: 'claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output',
       note: 'a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check'
