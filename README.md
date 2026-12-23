@@ -100,6 +100,13 @@ Environment variables (documented in `example-run-dev.sh`):
   `CANARY_FILENAME` are set. ⚠ It spends real USDC + sats; use Base Sepolia
   (`X402_NETWORK=eip155:84532`) against a test deployment.
 
+- Async paid-pin-claim (`X402_ASYNC_CLAIM=true`, default off): the paid
+  request returns **202** with `claimPending: true` and `paymentTxid` after the
+  BCH funding tx is broadcast, and the pin claim runs in the background. Poll
+  `GET /ipfs/claim-status/:cid` for `pending` / `settled` / `failed`. See
+  [dev-docs/canary-async-claim.md](./dev-docs/canary-async-claim.md) for the
+  canary runbook, rollback, and pass/fail criteria.
+
 The client needs no extra deps: the payment payload is built with the
 `@x402/core` + `@x402/evm` client scheme libs already in `package.json` (viem,
 used as the EVM signer, is resolved from `@x402/evm`'s own dependency tree).
