@@ -136,6 +136,42 @@ describe('#settlement-ledger', () => {
         assert.equal(err.code, 'X402_LEDGER_UNAVAILABLE')
       }
     })
+
+    it('rejects a claim_pending reference without re-charging', async () => {
+      const payment = makePayment({ nonce: 'pending-reserve' })
+      await uut.reservePayment({ payment })
+      await uut.markClaimPending({ payment, paymentTxid: 'fund-tx' })
+
+      const replay = await uut.reservePayment({ payment })
+      assert.isFalse(replay.ok)
+      assert.isTrue(replay.replay)
+      assert.equal(replay.status, 'claim_pending')
+    })
+
+    it('rejects a claim-failed (consumed:true) reference without re-charging', async () => {
+      const payment = makePayment({ nonce: 'claim-failed-reserve' })
+      await uut.reservePayment({ payment })
+      await uut.markClaimPending({ payment, paymentTxid: 'fund-tx' })
+      await uut.markClaimFailed({ payment, paymentTxid: 'fund-tx', error: 'exhausted' })
+
+      const replay = await uut.reservePayment({ payment })
+      assert.isFalse(replay.ok)
+      assert.isTrue(replay.replay)
+      assert.equal(replay.status, 'failed')
+    })
+
+    it('rejects a failed record flagged failurePhase:claim even if consumed is missing', async () => {
+      await Model.create({
+        reference: 'legacy-claim-failed',
+        status: 'failed',
+        failurePhase: 'claim',
+        paymentTxid: 'fund-tx',
+        events: []
+      })
+      const replay = await uut.reservePayment({ reference: 'legacy-claim-failed' })
+      assert.isFalse(replay.ok)
+      assert.isTrue(replay.replay)
+    })
   })
 
   describe('#checkPayment', () => {
@@ -168,6 +204,29 @@ describe('#settlement-ledger', () => {
       const check = await uut.checkPayment({ payment: {} })
       assert.isFalse(check.allowed)
       assert.include(check.reason, 'could not determine')
+    })
+
+    it('rejects a claim_pending reference as replay', async () => {
+      const payment = makePayment({ nonce: 'pending-check' })
+      await uut.reservePayment({ payment })
+      await uut.markClaimPending({ payment, paymentTxid: 'fund-tx' })
+
+      const check = await uut.checkPayment({ payment })
+      assert.isFalse(check.allowed)
+      assert.isTrue(check.replay)
+      assert.equal(check.status, 'claim_pending')
+    })
+
+    it('rejects a claim-failed (consumed) reference as replay', async () => {
+      const payment = makePayment({ nonce: 'claim-failed-check' })
+      await uut.reservePayment({ payment })
+      await uut.markClaimPending({ payment, paymentTxid: 'fund-tx' })
+      await uut.markClaimFailed({ payment, paymentTxid: 'fund-tx', error: 'exhausted' })
+
+      const check = await uut.checkPayment({ payment })
+      assert.isFalse(check.allowed)
+      assert.isTrue(check.replay)
+      assert.equal(check.status, 'failed')
     })
   })
 
@@ -222,6 +281,162 @@ describe('#settlement-ledger', () => {
         assert.include(err.message, 'no payment reference/nonce')
       }
     })
+
+    it('settles a claim_pending record and preserves claimPendingAt', async () => {
+      const payment = makePayment({ nonce: 'pending-settle' })
+      await uut.reservePayment({ payment, facilitator: 'cdp' })
+      const pending = await uut.markClaimPending({
+        payment,
+        paymentTxid: 'fund-tx',
+        cid: 'cid-p',
+        facilitator: 'cdp'
+      })
+
+      const settled = await uut.markSettled({
+        payment,
+        paymentTxid: 'fund-tx',
+        claimTxid: 'claim-tx',
+        facilitator: 'cdp'
+      })
+
+      assert.equal(settled.status, 'settled')
+      assert.equal(settled.consumed, true)
+      assert.equal(settled.paymentTxid, 'fund-tx')
+      assert.equal(settled.claimTxid, 'claim-tx')
+      assert.equal(settled.claimPendingAt.getTime(), pending.claimPendingAt.getTime())
+      assert.isNotNull(settled.settledAt)
+      assert.equal(settled.lastError, null)
+    })
+  })
+
+  describe('#markClaimPending', () => {
+    it('marks a reserved payment claim_pending, consumed, with funding txid and event', async () => {
+      const payment = makePayment()
+      await uut.reservePayment({ payment, facilitator: 'cdp' })
+
+      const pending = await uut.markClaimPending({
+        payment,
+        paymentTxid: 'bch-funding-txid',
+        cid: 'bafycid',
+        filename: 'test.txt',
+        facilitator: 'cdp'
+      })
+
+      assert.equal(pending.status, 'claim_pending')
+      assert.isTrue(pending.consumed)
+      assert.isNotNull(pending.consumedAt)
+      assert.isNotNull(pending.claimPendingAt)
+      assert.equal(pending.paymentTxid, 'bch-funding-txid')
+      assert.equal(pending.cid, 'bafycid')
+      assert.equal(pending.filename, 'test.txt')
+      assert.equal(pending.lastError, null)
+      assert.lengthOf(pending.events, 2)
+      assert.equal(pending.events[1].status, 'claim_pending')
+      assert.equal(pending.events[1].paymentTxid, 'bch-funding-txid')
+    })
+
+    it('creates a claim_pending record when there was no prior reservation', async () => {
+      const pending = await uut.markClaimPending({
+        reference: 'direct-pending',
+        paymentTxid: 'fund-tx',
+        cid: 'cid-direct',
+        facilitator: 'dexter'
+      })
+
+      assert.equal(pending.reference, 'direct-pending')
+      assert.equal(pending.status, 'claim_pending')
+      assert.isTrue(pending.consumed)
+      assert.isNotNull(pending.claimPendingAt)
+      assert.equal(pending.paymentTxid, 'fund-tx')
+      assert.equal(pending.facilitator, 'dexter')
+      assert.lengthOf(pending.events, 1)
+      assert.equal(pending.events[0].status, 'claim_pending')
+    })
+
+    it('is idempotent when already claim_pending', async () => {
+      const payment = makePayment({ nonce: 'idempotent-pending' })
+      await uut.reservePayment({ payment })
+      const first = await uut.markClaimPending({
+        payment,
+        paymentTxid: 'fund-tx',
+        facilitator: 'cdp'
+      })
+
+      const second = await uut.markClaimPending({
+        payment,
+        paymentTxid: 'fund-tx',
+        facilitator: 'cdp'
+      })
+
+      assert.equal(second.status, 'claim_pending')
+      assert.equal(second.claimPendingAt.getTime(), first.claimPendingAt.getTime())
+      assert.lengthOf(second.events, 2)
+    })
+
+    it('throws without a payment reference', async () => {
+      try {
+        await uut.markClaimPending({ payment: {} })
+        assert.fail('expected throw')
+      } catch (err) {
+        assert.include(err.message, 'no payment reference/nonce')
+      }
+    })
+  })
+
+  describe('#markClaimFailed', () => {
+    it('fails a claim_pending record while keeping the payment consumed and funded', async () => {
+      const payment = makePayment({ nonce: 'claim-failed-ref' })
+      await uut.reservePayment({ payment, facilitator: 'cdp' })
+      const pending = await uut.markClaimPending({
+        payment,
+        paymentTxid: 'fund-tx',
+        cid: 'cid-cf',
+        facilitator: 'cdp'
+      })
+
+      const failed = await uut.markClaimFailed({
+        payment,
+        paymentTxid: 'fund-tx',
+        error: new Error('claim retries exhausted'),
+        facilitator: 'cdp'
+      })
+
+      assert.equal(failed.status, 'failed')
+      assert.isTrue(failed.consumed)
+      assert.equal(failed.consumedAt.getTime(), pending.consumedAt.getTime())
+      assert.equal(failed.paymentTxid, 'fund-tx')
+      assert.equal(failed.failurePhase, 'claim')
+      assert.equal(failed.lastError, 'claim retries exhausted')
+      assert.isNotNull(failed.failedAt)
+      assert.equal(failed.claimPendingAt.getTime(), pending.claimPendingAt.getTime())
+      const lastEvent = failed.events[failed.events.length - 1]
+      assert.equal(lastEvent.status, 'failed')
+      assert.equal(lastEvent.error, 'claim retries exhausted')
+      assert.equal(lastEvent.paymentTxid, 'fund-tx')
+    })
+
+    it('creates a consumed claim-failed record when there was no prior reservation', async () => {
+      const failed = await uut.markClaimFailed({
+        reference: 'direct-claim-failed',
+        paymentTxid: 'fund-tx',
+        error: 'boom'
+      })
+
+      assert.equal(failed.status, 'failed')
+      assert.isTrue(failed.consumed)
+      assert.equal(failed.failurePhase, 'claim')
+      assert.equal(failed.paymentTxid, 'fund-tx')
+      assert.equal(failed.lastError, 'boom')
+    })
+
+    it('throws without a payment reference', async () => {
+      try {
+        await uut.markClaimFailed({ payment: {} })
+        assert.fail('expected throw')
+      } catch (err) {
+        assert.include(err.message, 'no payment reference/nonce')
+      }
+    })
   })
 
   describe('#findByCid', () => {
@@ -250,6 +465,98 @@ describe('#settlement-ledger', () => {
     it('returns an empty list for a missing/invalid cid', async () => {
       assert.deepEqual(await uut.findByCid(''), [])
       assert.deepEqual(await uut.findByCid(null), [])
+    })
+
+    it('passes through a $in status filter', async () => {
+      const p1 = makePayment({ nonce: 'in-1' })
+      await uut.reservePayment({ payment: p1, cid: 'cid-in' })
+      await uut.markClaimPending({ payment: p1, paymentTxid: 'pay-1', cid: 'cid-in' })
+
+      const p2 = makePayment({ nonce: 'in-2' })
+      await uut.reservePayment({ payment: p2, cid: 'cid-in' })
+      await uut.markFailed({ payment: p2, cid: 'cid-in', error: 'pre-broadcast' })
+
+      const matched = await uut.findByCid('cid-in', {
+        status: { $in: ['settled', 'claim_pending'] }
+      })
+      assert.lengthOf(matched, 1)
+      assert.equal(matched[0].reference, 'in-1')
+      assert.equal(matched[0].status, 'claim_pending')
+    })
+  })
+
+  describe('#findClaimByCid', () => {
+    it('picks the newest funded record and ignores pre-broadcast failures', async () => {
+      const old = new Date(Date.now() - 60 * 60 * 1000)
+      const mid = new Date(Date.now() - 30 * 60 * 1000)
+      const fresh = new Date(Date.now() - 60 * 1000)
+
+      await Model.create({
+        reference: 'old-settled',
+        status: 'settled',
+        consumed: true,
+        cid: 'cid-newest',
+        paymentTxid: 'pay-old',
+        claimTxid: 'claim-old',
+        settledAt: old,
+        createdAt: old,
+        updatedAt: old,
+        events: []
+      })
+      await Model.create({
+        reference: 'new-pending',
+        status: 'claim_pending',
+        consumed: true,
+        cid: 'cid-newest',
+        paymentTxid: 'pay-new',
+        claimPendingAt: fresh,
+        createdAt: fresh,
+        updatedAt: fresh,
+        events: []
+      })
+      await Model.create({
+        reference: 'prebroadcast-failed',
+        status: 'failed',
+        consumed: false,
+        cid: 'cid-newest',
+        paymentTxid: null,
+        failedAt: new Date(),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        events: []
+      })
+      await Model.create({
+        reference: 'mid-settled',
+        status: 'settled',
+        consumed: true,
+        cid: 'cid-newest',
+        paymentTxid: 'pay-mid',
+        settledAt: mid,
+        createdAt: mid,
+        updatedAt: mid,
+        events: []
+      })
+
+      const claim = await uut.findClaimByCid('cid-newest')
+      assert.equal(claim.reference, 'new-pending')
+      assert.equal(claim.status, 'claim_pending')
+      assert.equal(claim.paymentTxid, 'pay-new')
+    })
+
+    it('returns null when no funded record exists for the CID', async () => {
+      await Model.create({
+        reference: 'prebroadcast-only',
+        status: 'failed',
+        consumed: false,
+        cid: 'cid-empty',
+        paymentTxid: null,
+        events: []
+      })
+
+      assert.isNull(await uut.findClaimByCid('cid-empty'))
+      assert.isNull(await uut.findClaimByCid('cid-unknown'))
+      assert.isNull(await uut.findClaimByCid(''))
+      assert.isNull(await uut.findClaimByCid(null))
     })
   })
 
