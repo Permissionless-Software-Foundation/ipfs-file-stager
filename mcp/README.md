@@ -14,7 +14,7 @@ replicating) is a service feature, not a tool.
 ## ⚠️ Read this first
 
 **Uploading publishes the file before any payment.** The moment `pin_file` returns a CID,
-the bytes are retrievable (`GET /ipfs/download/<cid>`, and any IPFS gateway). Payment buys
+the bytes are retrievable (`GET /ipfs/download/<cid>` on the consumer instance, and any IPFS gateway). Payment buys
 **pinning** — durable replication plus an on-chain claim — not confidentiality. Uploads are
 also **irreversible**: content-addressed and cached by gateways, so deleting your copy does
 not unpublish it. Never pin secrets, keys or private documents.
@@ -42,6 +42,7 @@ cent and up at today's prices — quote is authoritative).
 | `X402_PRIVATE_KEY` | alternative to the file; prefer the file so the key never lands in a process list |
 | `X402_MAX_ATOMIC` | hard cap per call in USDC atomic units (default `20000` = $0.02). `pin_file` refuses to pay above it |
 | `PSFFPP_X402_BASE_URL` | endpoint base, default `https://file-hosting.cashstack.nl` |
+| `PSFFPP_RETRIEVAL_BASE_URL` | consumer instance used for `retrieval_url` (`GET <base>/ipfs/download/<cid>`); default `https://free-bch.fullstack.cash` |
 | `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
 | `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
 
@@ -85,7 +86,7 @@ at the top of `src/server.mjs` exists for that reason and must not be "fixed" by
   "claim_txid": null,
   "claim_status": "pending",
   "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes)",
-  "retrieval_url": "https://file-hosting.cashstack.nl/ipfs/download/bafkreic…",
+  "retrieval_url": "https://free-bch.fullstack.cash/ipfs/download/bafkreic…",
   "verify": "claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output",
   "note": "a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check"
 }
@@ -99,7 +100,7 @@ mode (the 409 unstaged case, the post-payment recovery path, the one-year term).
 ## Three checks, don't collapse them
 
 - **Claim for term** — the claim transaction, verifiable on a BCH explorer, permanent.
-- **Fetch for availability** — `GET /ipfs/download/<cid>` returns the bytes, or it doesn't.
+- **Fetch for availability** — `GET /ipfs/download/<cid>` on the consumer instance (`PSFFPP_RETRIEVAL_BASE_URL`) or any IPFS gateway returns the bytes, or it doesn't.
 - **sha256 for integrity** — hash what you fetched against what you uploaded.
 
 A receipt is not proof of availability, and a fetch is not proof of a pin.
@@ -111,8 +112,27 @@ npm run smoke                      # read-only: claim state for a known CID
 node test/smoke.mjs pin            # live: uploads ~70 bytes and pays the quote (costs ~$0.01)
 ```
 
+`npm run smoke` defaults to an x402-settled CID, so a healthy run prints a receipt and spends
+nothing; pass a CID to check any other pin. A 404 prints a note instead of raw JSON: the CID may
+belong to a pin made through the BCH rail, which the x402 ledger does not track (see `skill.md`).
+
 The smoke test spends real money when you run the `pin` mode. That is intentional — a
 mock of a payment flow proves nothing — but be aware of it in CI.
+
+## Releases
+
+Published to npm by the repo's Jenkins semantic-release pipeline — the root `package.json`
+`release` config runs `@semantic-release/npm` twice: once for the stager (`npmPublish: false`)
+and once with `pkgRoot: "mcp"` (`npmPublish: true`) to bump and publish this package. There is
+nothing to run locally: a `feat`/`fix` commit merged to `master` releases a new version.
+
+The version number tracks the **stager's release, not this package's maturity** — the first
+publish is 1.22.0 because the stager is at 1.22.0, not because the MCP server has had breaking
+changes. Read `skill.md` for what the service can do. Every stager release also bumps `mcp`
+even when `mcp/` did not change, so the npm version list is not a history of this package.
+
+`mcp/package-lock.json`'s version field is not bumped by the release (only `package.json` is);
+that is cosmetic and `npm ci` still works. Do not "fix" it with an `npm install` mid-release.
 
 ## License
 

@@ -7,8 +7,14 @@ import { claimStatus, upload, quote, payAndClaim } from '../src/server.mjs'
 const mode = process.argv[2] || 'status'
 
 if (mode === 'status') {
-  const cid = process.argv[3] || 'bafkreiaaxnymbaupc4weo3ho45ioxz25rjxa36opaloyp23vvv6lsh43im'
-  console.log(JSON.stringify(await claimStatus(cid), null, 2))
+  // Default is an x402-tracked CID that has settled, so a healthy run prints a receipt.
+  const cid = process.argv[3] || 'bafkreiethms6c3kyjtoncjjefsoussyto23gxyqwl56a24wfvjdrs5gpey'
+  const state = await claimStatus(cid)
+  if (state.status === 'not_found') {
+    console.log(`No x402 ledger record for this CID (${cid}). It may have been pinned through the BCH rail, which this endpoint doesn't track; see skill.md.`)
+  } else {
+    console.log(JSON.stringify(state, null, 2))
+  }
 } else if (mode === 'pin') {
   const p = '/tmp/mcp-smoke.txt'
   writeFileSync(p, `psffpp-x402-mcp smoke test ${new Date().toISOString()}\n`)

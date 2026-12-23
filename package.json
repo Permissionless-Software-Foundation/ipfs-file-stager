@@ -79,7 +79,23 @@
     "uuid": "8.3.2"
   },
   "release": {
+    "prepare": [
+      {
+        "path": "@semantic-release/npm",
+        "npmPublish": false
+      },
+      {
+        "path": "@semantic-release/npm",
+        "pkgRoot": "mcp",
+        "npmPublish": true
+      }
+    ],
     "publish": [
+      {
+        "path": "@semantic-release/npm",
+        "pkgRoot": "mcp",
+        "npmPublish": true
+      },
       {
         "path": "@semantic-release/npm",
         "npmPublish": false
