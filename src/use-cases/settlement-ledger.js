@@ -71,6 +71,7 @@ export class SettlementLedger {
     this.reservePayment = this.reservePayment.bind(this)
     this.checkPayment = this.checkPayment.bind(this)
     this.getRecord = this.getRecord.bind(this)
+    this.findByCid = this.findByCid.bind(this)
     this.markSettled = this.markSettled.bind(this)
     this.markFailed = this.markFailed.bind(this)
     this.listRecords = this.listRecords.bind(this)
@@ -152,6 +153,19 @@ export class SettlementLedger {
     if (!ref) return null
 
     return model.findOne({ reference: ref })
+  }
+
+  // All ledger records for a CID, optionally narrowed by additional query
+  // fields (e.g. { status: 'settled' }). Used by the pending-claim dedupe
+  // pre-check: a settled record carrying a claimTxid means this stager already
+  // broadcast a pin claim for the CID, even if the pin-service has not yet
+  // confirmed it (broadcast-but-not-yet-confirmed window).
+  async findByCid (cid, filter = {}) {
+    const model = this._requireModel()
+    if (!cid || typeof cid !== 'string') return []
+
+    const query = { ...(filter || {}), cid }
+    return model.find(query)
   }
 
   // Pure check (no write): is this payment reference reusable?

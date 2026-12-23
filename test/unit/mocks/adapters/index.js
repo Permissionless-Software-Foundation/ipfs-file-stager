@@ -189,6 +189,7 @@ const localdb = {
       const out = []
       for (const rec of this.records.values()) {
         if (query.status && rec.status !== query.status) continue
+        if (query.cid && rec.cid !== query.cid) continue
         out.push(this._clone(rec))
       }
       return out

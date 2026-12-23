@@ -48,6 +48,47 @@ describe('#x402PinDedupeMiddleware', () => {
     assert.isTrue(checkStub.calledOnceWith({ cid: CID }))
   })
 
+  it('returns 200 with the pending claim for a broadcast-but-unconfirmed CID (no charge, no 402)', async () => {
+    const claimTxid = 'dd'.repeat(32)
+    const checkStub = sandbox.stub().resolves({
+      alreadyPinned: false,
+      claimPending: true,
+      cid: CID,
+      claimTxid,
+      paymentTxid: 'ab'.repeat(32)
+    })
+    const mw = createX402PinDedupeMiddleware({
+      config: { apiPrefix: '/ipfs' },
+      useCases: { ipfs: { checkAlreadyPinned: checkStub } }
+    })
+    const setCalls = []
+    const ctx = makeCtx({
+      headers: {},
+      set: (key, value) => { setCalls.push([key, value]) }
+    })
+    let nextCalled = false
+
+    await mw(ctx, async () => { nextCalled = true })
+
+    assert.isFalse(nextCalled, 'must not fall through to the x402 gate')
+    assert.equal(ctx.status, 200)
+    assert.deepEqual(ctx.body, {
+      success: true,
+      alreadyPinned: false,
+      claimPending: true,
+      cid: CID,
+      claimTxid
+    })
+    // No payment challenge / settlement response headers are set, and no
+    // PAYMENT-SIGNATURE header was present on the request.
+    assert.isEmpty(setCalls)
+    const headerKeys = Object.keys(ctx.headers).map(k => k.toLowerCase())
+    assert.notInclude(headerKeys, 'payment-required')
+    assert.notInclude(headerKeys, 'payment-response')
+    assert.notProperty(ctx.request, 'headers')
+    assert.isTrue(checkStub.calledOnceWith({ cid: CID }))
+  })
+
   it('falls through to the paid path for a fresh CID (no pin record)', async () => {
     const mw = createX402PinDedupeMiddleware({
       config: { apiPrefix: '/ipfs' },

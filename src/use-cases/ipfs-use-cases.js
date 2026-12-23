@@ -37,6 +37,13 @@ const MAX_FILE_SIZE_BYTES = 100000000
 // persisted staged-sizes file can not grow without bound.
 const DEFAULT_CID_SIZES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
+// How long a settled settlement-ledger record (status settled + claimTxid) is
+// treated as a broadcast-but-not-yet-confirmed pin claim for dedupe purposes.
+// A claim older than this would long since be confirmed by the pin-service (so
+// the pin-status path matches) or gone. Overridable via
+// X402_PENDING_CLAIM_DEDUPE_TTL_MS / config.x402.pendingClaimDedupeTtlMs.
+const DEFAULT_PENDING_CLAIM_DEDUPE_TTL_MS = 2 * 60 * 60 * 1000
+
 // Transient wallet errors thrown by minimal-slp-wallet BEFORE any transaction
 // is built or broadcast, when the wallet's UTXO store has no spendable BCH
 // UTXOs. Exact strings in minimal-slp-wallet 7.1.7:
@@ -93,6 +100,10 @@ class IpfsUseCases {
     this._logPinClaimTiming = this._logPinClaimTiming.bind(this)
     this.checkAlreadyPinned = this.checkAlreadyPinned.bind(this)
     this._getPinRecord = this._getPinRecord.bind(this)
+    this._getConfirmedPin = this._getConfirmedPin.bind(this)
+    this._findPendingClaim = this._findPendingClaim.bind(this)
+    this._getPendingClaimDedupeTtlMs = this._getPendingClaimDedupeTtlMs.bind(this)
+    this._pendingClaimTimestampMs = this._pendingClaimTimestampMs.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
     this._getPinServiceQuote = this._getPinServiceQuote.bind(this)
     this._getPaymentTx = this._getPaymentTx.bind(this)
@@ -568,9 +579,28 @@ class IpfsUseCases {
   // semantics as the pin-service pin-status: pinned = dataPinned true AND
   // validClaim true. Additionally require the claim + payment txids that
   // evidence the claim (claimTxid AND proofOfBurnTxid). Anything ambiguous or
-  // incomplete returns null (fall through to the normal paid path) so this
-  // check can never hand out a free pin claim.
+  // incomplete on the confirmed path falls through to the pending-claim check
+  // below (and then to the normal paid path) so this check can never hand out
+  // a free pin claim.
   async checkAlreadyPinned (inObj = {}) {
+    const { cid } = inObj
+    if (!cid || typeof cid !== 'string') return null
+
+    // 1. Confirmed pin path (unchanged): pin-service pin-status says pinned + valid.
+    const confirmed = await this._getConfirmedPin({ cid })
+    if (confirmed) return confirmed
+
+    // 2. Pending-claim path: a claim we broadcast but that the pin-service has
+    // not confirmed/validated yet (pin-status 404 or pending) must still not be
+    // charged twice. Consults the settlement ledger for our own settled record
+    // for this CID with a claimTxid inside the dedupe TTL window.
+    return this._findPendingClaim({ cid })
+  }
+
+  // Confirmed-pin lookup (existing behavior): returns the alreadyPinned result
+  // only when pin-status reports dataPinned:true AND validClaim:true AND both
+  // txids. Any failure or ambiguity returns null (fail open to the paid path).
+  async _getConfirmedPin (inObj = {}) {
     const { cid } = inObj
     if (!cid || typeof cid !== 'string') return null
 
@@ -605,6 +635,99 @@ class IpfsUseCases {
       claimTxid,
       proofOfBurnTxid,
       dataPinned: true
+    }
+  }
+
+  // Dedupe TTL for a broadcast-but-unconfirmed claim, in milliseconds.
+  // Precedence: env > config.x402.pendingClaimDedupeTtlMs > code default.
+  _getPendingClaimDedupeTtlMs () {
+    const parse = (value) => {
+      if (value === undefined || value === null || value === '') return undefined
+      const parsed = Number(value)
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+    }
+
+    return parse(process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS) ??
+      parse(this.config?.x402?.pendingClaimDedupeTtlMs) ??
+      DEFAULT_PENDING_CLAIM_DEDUPE_TTL_MS
+  }
+
+  // Timestamp (ms) of a settlement ledger record: the settle time is when the
+  // claimTxid was recorded, so prefer settledAt, then the other lifecycle
+  // stamps. Returns null when no usable timestamp is present.
+  _pendingClaimTimestampMs (record) {
+    if (!record || typeof record !== 'object') return null
+
+    for (const field of ['settledAt', 'consumedAt', 'updatedAt', 'createdAt']) {
+      const value = record[field]
+      if (!value) continue
+      const ms = value instanceof Date ? value.getTime() : new Date(value).getTime()
+      if (Number.isFinite(ms)) return ms
+    }
+
+    return null
+  }
+
+  // Look for our own recent settled claim for this CID in the settlement
+  // ledger. A settled record with a claimTxid inside the dedupe TTL window
+  // means this stager already broadcast a pin claim for the CID; the
+  // pin-service simply has not confirmed/validated it yet, so a second request
+  // must not be charged again.
+  //
+  // Fail-open: any ledger error (or no matching record) returns null, exactly
+  // as the pre-check behaved before.
+  async _findPendingClaim (inObj = {}) {
+    const { cid } = inObj
+    if (!cid || typeof cid !== 'string') return null
+
+    try {
+      const ledger = this.settlementLedger
+      if (!ledger || typeof ledger.findByCid !== 'function') return null
+
+      const records = await ledger.findByCid(cid, { status: 'settled' })
+      if (!Array.isArray(records) || records.length === 0) return null
+
+      const ttlMs = this._getPendingClaimDedupeTtlMs()
+      const now = this.nowFn()
+      let match = null
+
+      for (const record of records) {
+        if (!record || typeof record !== 'object') continue
+        if (record.status !== 'settled') continue
+        if (record.cid && record.cid !== cid) continue
+
+        const claimTxid = typeof record.claimTxid === 'string' ? record.claimTxid.trim() : ''
+        if (!claimTxid) continue
+
+        const ts = this._pendingClaimTimestampMs(record)
+        if (ts === null) continue
+
+        // Older than the window: the claim would long since be confirmed or gone.
+        if (now - ts > ttlMs) continue
+
+        if (!match || ts > match.ts) {
+          const paymentTxid = typeof record.paymentTxid === 'string'
+            ? record.paymentTxid.trim()
+            : ''
+          match = { ts, claimTxid, paymentTxid: paymentTxid || undefined }
+        }
+      }
+
+      if (!match) return null
+
+      const result = {
+        alreadyPinned: false,
+        claimPending: true,
+        cid,
+        claimTxid: match.claimTxid
+      }
+      if (match.paymentTxid) result.paymentTxid = match.paymentTxid
+
+      return result
+    } catch (err) {
+      // Fail open: a ledger error must never make a pin claim free.
+      console.error(`[x402] pending-claim dedupe lookup failed for ${cid}: ${err.message || err}`)
+      return null
     }
   }
 
@@ -647,7 +770,23 @@ class IpfsUseCases {
       // pre-check middleware also runs this check before the x402 402 gate.
       const alreadyPinned = await this.checkAlreadyPinned({ cid })
       if (alreadyPinned) {
-        console.log(`[x402] CID ${cid} already has a valid pin claim (${alreadyPinned.claimTxid}); returning alreadyPinned without charging.`)
+        if (alreadyPinned.claimPending) {
+          // A broadcast-but-unconfirmed claim for this CID: never charge again.
+          // But a REPLAYED payment payload must still be rejected as a replay
+          // (not reported as a successful pending claim), so keep the replay
+          // rejection contract for an already-used payment reference.
+          if (x402Payment && typeof this.settlementLedger?.checkPayment === 'function') {
+            const replayCheck = await this.settlementLedger.checkPayment({ payment: x402Payment })
+            if (replayCheck && replayCheck.replay) {
+              throw paymentRequiredError(
+                `x402 payment rejected: ${replayCheck.reason || 'payment reference has already been used'}`
+              )
+            }
+          }
+          console.log(`[x402] CID ${cid} has a pending pin claim (${alreadyPinned.claimTxid}); returning claimPending without charging.`)
+        } else {
+          console.log(`[x402] CID ${cid} already has a valid pin claim (${alreadyPinned.claimTxid}); returning alreadyPinned without charging.`)
+        }
         return alreadyPinned
       }
 

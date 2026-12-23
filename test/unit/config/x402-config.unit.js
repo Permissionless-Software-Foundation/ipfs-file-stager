@@ -14,7 +14,8 @@ describe('#config/env/common x402 env parsing', () => {
     'X402_USDC_PAYTO_ADDRESS', 'X402_USDC_ASSET', 'X402_SPOT_RATE_URL',
     'X402_SPOT_BUFFER', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
     'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX',
-    'X402_CLAIM_FEE_RATE', 'X402_UTXO_CONSUMER_URLS', 'X402_BCH_API_URL'
+    'X402_CLAIM_FEE_RATE', 'X402_UTXO_CONSUMER_URLS', 'X402_BCH_API_URL',
+    'X402_PENDING_CLAIM_DEDUPE_TTL_MS'
   ]
   const saved = {}
 
@@ -159,6 +160,20 @@ describe('#config/env/common x402 env parsing', () => {
     process.env.X402_CLAIM_FEE_RATE = 'not-a-number'
     const bad = await load('fee-bad')
     assert.equal(bad.x402.claimFeeRate, 2)
+  })
+
+  it('reads X402_PENDING_CLAIM_DEDUPE_TTL_MS with a 2 hour default', async () => {
+    delete process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS
+    const defaults = await load('pending-ttl-default')
+    assert.equal(defaults.x402.pendingClaimDedupeTtlMs, 2 * 60 * 60 * 1000)
+
+    process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS = '600000'
+    const custom = await load('pending-ttl-custom')
+    assert.equal(custom.x402.pendingClaimDedupeTtlMs, 600000)
+
+    process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS = 'not-a-number'
+    const bad = await load('pending-ttl-bad')
+    assert.equal(bad.x402.pendingClaimDedupeTtlMs, 2 * 60 * 60 * 1000)
   })
 
   it('reads X402_UTXO_CONSUMER_URLS with consumer-api defaults and keeps fulcrum as last resort', async () => {

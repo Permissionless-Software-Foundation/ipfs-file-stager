@@ -58,6 +58,24 @@ export function createX402PinDedupeMiddleware (opts = {}) {
       return
     }
 
+    // Broadcast-but-not-yet-confirmed claim: this stager already settled a pin
+    // claim for the CID (settlement ledger record with a claimTxid inside the
+    // dedupe TTL), but the pin-service has not confirmed/validated it yet.
+    // Return 200 with the pending claim instead of charging a second time. This
+    // runs before the x402 gate, so it works with no PAYMENT-SIGNATURE header
+    // and sets no PAYMENT-REQUIRED / PAYMENT-RESPONSE headers.
+    if (result && result.claimPending) {
+      ctx.status = 200
+      ctx.body = {
+        success: true,
+        alreadyPinned: false,
+        claimPending: true,
+        cid: result.cid || cid,
+        claimTxid: result.claimTxid
+      }
+      return
+    }
+
     return next()
   }
 }

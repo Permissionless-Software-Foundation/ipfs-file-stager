@@ -205,6 +205,17 @@ const x402Defaults = {
   // Persisted x402 settlement ledger retention (days).
   ledgerRetentionDays: parsePositiveNumber(process.env.X402_LEDGER_RETENTION_DAYS, 90),
 
+  // Pending-claim dedupe window (milliseconds). A settled settlement-ledger
+  // record for a CID that carries a claimTxid and is younger than this window
+  // is treated as a broadcast-but-not-yet-confirmed claim: a second paid
+  // request for the same CID returns 200 (claimPending) instead of being
+  // charged again. A record older than this window is ignored (a claim that
+  // old would long since be confirmed or gone).
+  pendingClaimDedupeTtlMs: parsePositiveNumber(
+    process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS,
+    2 * 60 * 60 * 1000
+  ),
+
   // Bounded retry of the pin-claim call after the BCH funding broadcast.
   // Defaults: 3 attempts with 5s / 15s backoff between attempts.
   claimRetryAttempts: parsePositiveNumber(process.env.X402_CLAIM_RETRY_ATTEMPTS, 3),
