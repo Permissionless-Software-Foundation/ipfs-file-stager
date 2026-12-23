@@ -76,15 +76,22 @@ amount = usdc rounded UP to 6 decimals (USDC atomic units)
 | 5,000,000 | 28,500 | **0.10** |
 | 10,000,000 | 57,000 | **0.20** |
 
-**What you pay vs what the pin costs (disclosed, not discovered):** the PS010 pin
-costs us **~$0.0104/MB** at current rates; we charge **$0.02/MB** — roughly **half of
-what you pay is the pin, the other half is the call and the operations around it**
-(~1.9× per MB). Exact integer math: `amountAtomic = max(10000, ceil(bytes / 50))`
-for $0.02/MB (USDC atomic units).
+**What you pay vs what the pin costs (disclosed, not discovered):** **at today's BCH
+rate the pin is about half of what you pay; if BCH roughly doubles, the pin alone is
+the whole price and the cost floor starts lifting the quote.** (The pin is the PS010
+`requiredSatsBCH` fee; the cost floor is the USDC equivalent of the PS010 sats × 1.1
+spot buffer, applied automatically.) Exact integer arithmetic:
+`usdcPerMbAtomic = round(X402_USDC_PER_MB × 1e6)`;
+`amountAtomic = max(10000, ceil(bytes × usdcPerMbAtomic / 1e6))` — at the default
+`X402_USDC_PER_MB=0.02` (20000 atomic/MB) this is `ceil(bytes / 50)`. The setting can
+change; the formula is the general rule.
 
 There is **no pricing cliff** — the charge is continuous in bytes. BCH/USD moves only
 matter if the PS010 cost cover rises above the $0.02/MB meter (at spot ≈ $182.6 it
 does not).
+
+**At exactly half a megabyte (500,000 B) the meter and the 0.01 USDC minimum coincide
+(10,000 atomic) — neither binds.** First size where the meter actually binds: 500,001 B.
 
 **The empty-body probe returns the minimum charge.** `POST /ipfs/generatePinClaim`
 with `{}` has no CID/size to price, so it answers 402 with the floor quote — **0.01
