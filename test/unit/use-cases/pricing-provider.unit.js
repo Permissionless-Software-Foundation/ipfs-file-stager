@@ -3,6 +3,7 @@ import { assert } from 'chai'
 import sinon from 'sinon'
 
 import { PricingProvider, parseSpotRateUsdPerBch } from '../../../src/use-cases/pricing-provider.js'
+import { computeRequiredUsdcAtomic } from '../../../src/lib/x402/quote.js'
 
 const PAYOUT_ADDRESS = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
 
@@ -265,12 +266,15 @@ describe('#PricingProvider', () => {
       assert.equal(quote.satsPerMb, 5700)
       assert.equal(quote.mbUnits, 1)
       assert.equal(quote.satsRequired, 5700)
-      // 5700 sats = 0.000057 BCH -> $0.0285
-      assert.equal(quote.usdcAtomic, '28500')
+      // USDC meter is $0.02/MB pro-rata, independent of the sats conversion.
+      assert.equal(quote.usdcPerMb, 0.02)
+      assert.equal(quote.usdcAtomic, '20000')
+      assert.equal(quote.usdc, 0.02)
+      assert.isFalse(quote.minChargeApplied)
       assert.isFalse(quote.dustFloorApplied)
     })
 
-    it('rounds the size up to whole MB units: ceil(bytes / 1MB)', async () => {
+    it('pro-rates USDC by bytes with no whole-MB cliff and uses PS010 sats', async () => {
       const axios = {
         get: sandbox.stub().callsFake(async (url) => {
           if (url.includes('payment-address')) {
@@ -286,9 +290,60 @@ describe('#PricingProvider', () => {
 
       const quote = await uut.priceRequestBytes(1000001)
 
+      // Legacy informational mbUnits stays ceil(1000001/1e6) = 2.
       assert.equal(quote.mbUnits, 2)
-      assert.equal(quote.satsRequired, 11400)
-      assert.equal(quote.usdcAtomic, '57000')
+      // PS010 requiredSatsBCH is pro-rated: ceil(1000001 * 5700 / 1e6) = 5701.
+      assert.equal(quote.meteredSats, 5701)
+      assert.equal(quote.satsRequired, 5701)
+      // 1.000001 MB * $0.02/MB = 20000.02 atomic -> ceil 20001 (not 40000).
+      assert.equal(quote.usdcAtomic, '20001')
+    })
+
+    it('prices the USDC meter per byte schedule with a 0.01 USDC minimum', async () => {
+      const getQuote = sandbox.stub().resolves({ address: PAYOUT_ADDRESS, satsPerMb: 5700 })
+      const axios = { get: sandbox.stub().resolves({ data: { amount: '500' } }) }
+      const uut = new PricingProvider({
+        config: makeConfig({ spotBuffer: 1, minChargeUsdc: 0.01 }),
+        axios,
+        getQuote
+      })
+
+      const cases = [
+        [44, '10000', true],
+        [1000000, '20000', false],
+        [1000001, '20001', false],
+        [1200000, '24000', false],
+        [5000000, '100000', false],
+        [10000000, '200000', false]
+      ]
+      for (const [bytes, expected, minApplied] of cases) {
+        const quote = await uut.priceRequestBytes(bytes)
+        assert.equal(quote.usdcAtomic, expected, `${bytes} bytes -> ${expected}`)
+        assert.equal(quote.minChargeApplied, minApplied, `${bytes} bytes minChargeApplied`)
+      }
+    })
+
+    it('PS010 cost-cover floor wins when it exceeds the $0.02/MB USDC meter', async () => {
+      const getQuote = sandbox.stub().resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+      // $5000/BCH x 1.1 buffer: 2000 sats (0.00002 BCH) = ~$0.11 = 110000 atomic.
+      const axios = { get: sandbox.stub().resolves({ data: { amount: '5000' } }) }
+      const uut = new PricingProvider({
+        config: makeConfig({ spotBuffer: 1.1, minChargeUsdc: 0.01 }),
+        axios,
+        getQuote
+      })
+
+      const quote = await uut.priceRequestBytes(1000000)
+      assert.equal(quote.usdcAtomic, '20000', 'USDC meter is $0.02/MB')
+
+      const parity = await computeRequiredUsdcAtomic({
+        pricingProvider: uut,
+        fileSizeBytes: 1000000,
+        sizeQuote: quote
+      })
+      assert.equal(parity.satsRequired, 2000)
+      assert.equal(parity.satsCover.usdcAtomic, '110000')
+      assert.equal(parity.requiredUsdcAtomic, '110000', 'cost cover must win')
     })
 
     it('floors the sats quote at the BCH dust limit (546 sats)', async () => {
@@ -310,12 +365,12 @@ describe('#PricingProvider', () => {
       assert.equal(quote.mbUnits, 1)
       assert.equal(quote.satsRequired, 546)
       assert.isTrue(quote.dustFloorApplied)
-      // 546 sats is below the $0.01 min charge -> floored in USDC
+      // 10 bytes * $0.02/MB is below the $0.01 min charge -> floored in USDC
       assert.isTrue(quote.minChargeApplied)
       assert.equal(quote.usdcAtomic, '10000')
     })
 
-    it('applies the buffer multiplier on top of the spot rate', async () => {
+    it('USDC meter ignores the spot buffer (which only affects the sats-cover floor)', async () => {
       const axios = {
         get: sandbox.stub().callsFake(async (url) => {
           if (url.includes('payment-address')) {
@@ -331,9 +386,12 @@ describe('#PricingProvider', () => {
 
       const quote = await uut.priceRequestBytes(1000000)
 
-      // 2000 sats = 0.00002 BCH -> $0.01 x 1.25 = $0.0125
+      // 1 MB * $0.02/MB = $0.02 (20000 atomic), independent of spot/buffer.
       assert.equal(quote.satsRequired, 2000)
-      assert.equal(quote.usdcAtomic, '12500')
+      assert.equal(quote.usdcAtomic, '20000')
+      // The sats conversion still applies the buffer and is below the meter here.
+      const cover = await uut.usdcForSats(2000)
+      assert.equal(cover.usdcAtomic, '12500')
     })
 
     it('caches the council satsPerMb rate within the TTL and refetches after', async () => {
@@ -362,6 +420,7 @@ describe('#PricingProvider', () => {
       const uut = new PricingProvider({ config: makeConfig(), axios, getQuote })
 
       await uut.priceRequestBytes(1000000)
+      await uut.usdcForSats(2000)
       assert.isNotNull(uut.satsCache)
       assert.isNotNull(uut.spotCache)
 
@@ -386,6 +445,7 @@ describe('#PricingProvider', () => {
 
       assert.equal(quote.mbUnits, 2)
       assert.equal(quote.satsRequired, 4000)
+      assert.equal(quote.usdcAtomic, '40000')
     })
 
     it('fails closed on a bad byte size', async () => {

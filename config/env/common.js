@@ -180,6 +180,10 @@ const x402Defaults = {
   ).trim(),
   // Multiplier applied to the spot conversion (covers drift + swap friction).
   spotBuffer: parsePositiveNumber(process.env.X402_SPOT_BUFFER, 1.1),
+  // USDC price per MB, pro-rated by bytes (no whole-MB cliff). Defaults to
+  // $0.02/MB. The USDC quote is additionally floored at the USDC equivalent
+  // of the PS010 sats the stager spends on the BCH pin claim.
+  usdcPerMb: parsePositiveNumber(process.env.X402_USDC_PER_MB, 0.02),
   // Minimum charge in USDC, so dust-sized requests are never underpriced.
   minChargeUsdc: parsePositiveNumber(process.env.X402_MIN_CHARGE_USDC, 0.01),
   // Cache TTLs (seconds) for the council sats/MB rate and the spot rate.

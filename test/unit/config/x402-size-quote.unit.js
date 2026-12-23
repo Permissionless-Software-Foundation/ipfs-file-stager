@@ -105,8 +105,9 @@ describe('#x402 402 quote prices from the CID real size', () => {
     const quote = await priceFn(makeContext({ cid: CID, filename: 'big.bin' }))
 
     assert.isTrue(stat.calledOnceWithExactly({ cid: CID }))
-    // 11 MB at 705 sats/MB = 7755 sats -> ~0.04265 USDC (~42651 atomic live).
-    assert.equal(expected.usdcAtomic, '42653')
+    // 10485760 bytes * $0.02/MB pro-rata = 209715.2 atomic -> ceil 209716.
+    // (PS010 sats cover: 7393 sats at $500/BCH x1.1 = 40662 atomic, below meter.)
+    assert.equal(expected.usdcAtomic, '209716')
     assert.equal(quote.amount, expected.usdcAtomic)
     assert.notEqual(quote.amount, '10000', 'must not quote the floor for a real 10 MB file')
   })
@@ -184,7 +185,8 @@ describe('#x402 402 quote prices from the CID real size', () => {
 
     assert.isFalse(stat.called, 'declared size must win without a stat lookup')
     assert.equal(quote.amount, expected.usdcAtomic)
-    assert.equal(quote.amount, '11000')
+    // 1 MB at $0.02/MB = 20000 atomic (PS010 cover is 11000 atomic).
+    assert.equal(quote.amount, '20000')
   })
 
   it('falls back to the floor quote when stat() fails, without throwing', async () => {
@@ -383,7 +385,7 @@ describe('#x402 402 quote prices from the CID real size', () => {
       warn: () => {}
     })
     const quote = await priceFn(makeContext({ cid: CID, filename: 'one.bin' }))
-    assert.equal(quote.amount, '11000')
+    assert.equal(quote.amount, '20000')
 
     const uut = new IpfsUseCases({ adapters, pricingProvider: sharedProvider, quoteStore })
     uut.PSFFPP = PSFFPPMock.PSFFPPMock
@@ -420,7 +422,7 @@ describe('#x402 402 quote prices from the CID real size', () => {
       })
 
       assert.isTrue(result.success)
-      assert.equal(result.x402.requiredUsdc, 0.011)
+      assert.equal(result.x402.requiredUsdc, 0.02)
       assert.equal(spotCalls, 1, 'the spot rate must be fetched once and shared via the cache')
     } finally {
       uut.config.pinServiceUrl = origPinServiceUrl
