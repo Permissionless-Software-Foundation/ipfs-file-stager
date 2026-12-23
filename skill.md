@@ -122,8 +122,11 @@ USDC (10000 atomic)** under this pricing. Always read the 402 for *your* request
      — the USDC settlement happens with this response; the BCH pin claim continues
      in the background. Poll `GET /ipfs/claim-status/<cid>` until `status` is
      `settled` (typically ~10–60 s) and read `claimTxid`. **`settled` means the
-     claim is on-chain — not that the bytes are pinned.** Confirm availability with
-     the fetch below (and `dataPinned` in pin-status) — see the three-check section.
+     claim transaction has been broadcast (accepted by the network) — it may still be
+     unconfirmed when you read it; BCH blocks average ~10 minutes — and it does not
+     mean the bytes are pinned.** Check an explorer or `txData` for confirmations,
+     and confirm availability with the fetch below (and `dataPinned` in pin-status)
+     — see the three-check section.
 4. **Verify the receipt** — see the worked example below.
 
 ### Which chain is which (don't mix them up)
@@ -169,7 +172,8 @@ _(captured under the pre-2026-12-23-evening pricing: whole-MB billing, so a smal
 }
 ```
 
-`GET /ipfs/claim-status/<cid>` once settled:
+`GET /ipfs/claim-status/<cid>` once settled (broadcast — the claim may still be
+unconfirmed when you read this):
 
 ```json
 {
