@@ -114,6 +114,16 @@ node test/smoke.mjs pin            # live: uploads ~70 bytes and pays the quote 
 The smoke test spends real money when you run the `pin` mode. That is intentional — a
 mock of a payment flow proves nothing — but be aware of it in CI.
 
+## Releases
+
+Published to npm by the repo's Jenkins semantic-release pipeline — the root `package.json`
+`release` config runs `@semantic-release/npm` twice: once for the stager (`npmPublish: false`)
+and once with `pkgRoot: "mcp"` (`npmPublish: true`) to bump and publish this package. There is
+nothing to run locally: a `feat`/`fix` commit merged to `master` releases a new version.
+
+Note the version tracks the ipfs-file-stager release tag (both packages are bumped together by
+the same run).
+
 ## License
 
 MIT, same as the stager it ships beside.
