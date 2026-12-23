@@ -67,14 +67,19 @@ usdc   = max( (bytes / 1,000,000) * 0.02, 0.01, (sats / 1e8) * BCH_USD * 1.1 )
 amount = usdc rounded UP to 6 decimals (USDC atomic units)
 ```
 
-| bytes | PS010 sats (BCH side) | **quoted USDC** |
-|---|---|---|
-| 44 | 570 | **0.01** (minimum) |
-| 1,000,000 | 5,700 | **0.02** |
-| 1,000,001 | 5,701 | **0.020001** |
-| 1,200,000 | 6,840 | **0.024** |
-| 5,000,000 | 28,500 | **0.10** |
-| 10,000,000 | 57,000 | **0.20** |
+| bytes | PS010 sats (BCH side) | **quoted USDC** | pin cost @ $182.6/BCH | charge ÷ cost |
+|---|---|---|---|---|
+| 44 | 570 | **0.01** (minimum) | 0.001041 | 9.61× (minimum binds) |
+| 500,000 | 2,850 | **0.01** | 0.005204 | 1.92× |
+| 500,001 | 2,851 | **0.010001** | 0.005206 | 1.92× |
+| 1,000,000 | 5,700 | **0.02** | 0.010408 | 1.92× |
+| 1,000,001 | 5,701 | **0.020001** | 0.010410 | 1.92× |
+| 1,200,000 | 6,840 | **0.024** | 0.012490 | 1.92× |
+| 5,000,000 | 28,500 | **0.10** | 0.052041 | 1.92× |
+| 10,000,000 | 57,000 | **0.20** | 0.104082 | 1.92× |
+
+_Measured on production 2026-12-23 at deployed commit `3cc841b9df74` (two independent
+runs, two hosts, identical atomic amounts); re-measure after any pricing change._
 
 **What you pay vs what the pin costs (disclosed, not discovered):** **we charge about
 twice what the pin costs, at every size. Under one cent the minimum applies, so small
