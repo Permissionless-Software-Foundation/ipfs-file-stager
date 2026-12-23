@@ -96,6 +96,8 @@ class IpfsUseCases {
     this.clearStagedFiles = this.clearStagedFiles.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
+    this._prefetchClaimUtxos = this._prefetchClaimUtxos.bind(this)
+    this._createPinClaimBCHWithPrefetchedUtxos = this._createPinClaimBCHWithPrefetchedUtxos.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
     this._logPinClaimTiming = this._logPinClaimTiming.bind(this)
     this.checkAlreadyPinned = this.checkAlreadyPinned.bind(this)
@@ -532,7 +534,27 @@ class IpfsUseCases {
       if (typeof psffpp.createPinClaimBCH !== 'function') {
         throw new Error('The installed psffpp library does not implement createPinClaimBCH(). Update the psffpp dependency.')
       }
-      const { claimTxid } = await psffpp.createPinClaimBCH({ cid, filename, paymentTxid })
+
+      // The psffpp claim builder makes two slow consumer-api round trips of its
+      // own: wallet.initialize() (-> /bch/utxos) and then wallet.getUtxos()
+      // (-> /bch/utxos again). Prefetch the wallet's UTXOs ONCE with the fast
+      // chain (_fetchFundingUtxos) and hand that snapshot to the builder.
+      //
+      // The builder's initialize()/getUtxos() are temporarily overridden for
+      // the duration of the claim, so serialize the critical section per wallet
+      // address: a concurrent claim must not see these overrides or reuse the
+      // same UTXO snapshot.
+      const walletAddress = wallet.walletInfo?.address || wallet.walletInfo?.cashAddress
+      const { claimTxid } = await this._withFundingLock(walletAddress, () =>
+        this._createPinClaimBCHWithPrefetchedUtxos({
+          psffpp,
+          wallet,
+          walletAddress,
+          cid,
+          filename,
+          paymentTxid
+        })
+      )
       console.log('Created Pin Claim: ', claimTxid)
 
       return {
@@ -543,6 +565,90 @@ class IpfsUseCases {
     } catch (err) {
       console.error('Error in ipfs-use-cases.js/createPinClaim(): ', err)
       throw err
+    }
+  }
+
+  // Fetch a fresh UTXO snapshot for the claim builder. Returns null (and logs a
+  // warn) when the prefetch is unavailable or empty, so the caller can fall
+  // back to the psffpp builder's own initialize()/getUtxos() path.
+  async _prefetchClaimUtxos (walletAddress) {
+    if (!walletAddress || typeof walletAddress !== 'string') {
+      console.warn(
+        '[x402] claim UTXO prefetch skipped: the BCH wallet does not expose its address. ' +
+        'Falling back to the psffpp claim builder wallet calls.'
+      )
+      return null
+    }
+
+    try {
+      const utxos = await this._fetchFundingUtxos(walletAddress)
+      if (!Array.isArray(utxos) || utxos.length === 0) {
+        console.warn(
+          `[x402] claim UTXO prefetch for ${walletAddress} returned no UTXOs. ` +
+          'Falling back to the psffpp claim builder wallet calls.'
+        )
+        return null
+      }
+      return utxos
+    } catch (err) {
+      console.warn(
+        `[x402] claim UTXO prefetch for ${walletAddress} failed: ${err.message}. ` +
+        'Falling back to the psffpp claim builder wallet calls.'
+      )
+      return null
+    }
+  }
+
+  // Run psffpp.createPinClaimBCH() with the prefetched UTXO snapshot injected
+  // into the wallet. Must be called while holding the per-wallet-address lock
+  // (see _withFundingLock) because it overrides wallet.initialize() and
+  // wallet.getUtxos() for the duration of the claim.
+  //
+  // The psffpp builder does:
+  //   await this.wallet.initialize()
+  //   let utxos = await this.wallet.getUtxos(); utxos = utxos.bchUtxos
+  // so both are overridden to reuse the single prefetched list.
+  async _createPinClaimBCHWithPrefetchedUtxos ({ psffpp, wallet, walletAddress, cid, filename, paymentTxid }) {
+    const utxos = await this._prefetchClaimUtxos(walletAddress)
+
+    if (!utxos) {
+      // Prefetch unavailable: fall back to the builder's own wallet calls.
+      return psffpp.createPinClaimBCH({ cid, filename, paymentTxid })
+    }
+
+    // Inject the snapshot into the wallet store, as _fundBchPayment() does.
+    wallet.utxos = wallet.utxos || {}
+    wallet.utxos.utxoStore = {
+      ...(wallet.utxos.utxoStore || {}),
+      bchUtxos: utxos
+    }
+
+    const hadInitialize = Object.prototype.hasOwnProperty.call(wallet, 'initialize')
+    const originalInitialize = wallet.initialize
+    const hadGetUtxos = Object.prototype.hasOwnProperty.call(wallet, 'getUtxos')
+    const originalGetUtxos = wallet.getUtxos
+
+    wallet.initialize = async () => {}
+    wallet.getUtxos = async () => ({ bchUtxos: utxos })
+
+    try {
+      return await psffpp.createPinClaimBCH({ cid, filename, paymentTxid })
+    } finally {
+      // Always restore the real wallet methods, even if the claim throws.
+      if (hadInitialize) {
+        wallet.initialize = originalInitialize
+      } else {
+        delete wallet.initialize
+      }
+      if (hadGetUtxos) {
+        wallet.getUtxos = originalGetUtxos
+      } else {
+        delete wallet.getUtxos
+      }
+
+      // The claim builder spends one of those UTXOs with the claim TX: drop any
+      // cached snapshot so the next claim fetches a fresh UTXO set.
+      if (this.utxoCache) this.utxoCache.delete(walletAddress)
     }
   }
 
