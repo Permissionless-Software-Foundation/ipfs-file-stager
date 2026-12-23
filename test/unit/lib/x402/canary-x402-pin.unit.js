@@ -36,7 +36,7 @@ function makeManifest (overrides = {}) {
               description: 'council pricing'
             },
             payTo: PAY_TO,
-            maxTimeoutSeconds: 120,
+            maxTimeoutSeconds: 600,
             description: 'stager pin claim',
             mimeType: 'application/json',
             extra: { name: 'USD Coin', version: '2' }
@@ -64,7 +64,7 @@ function makePaymentRequired (acceptOverrides = {}) {
         amount: '15000',
         asset: USDC_BASE,
         payTo: PAY_TO,
-        maxTimeoutSeconds: 120,
+        maxTimeoutSeconds: 600,
         extra: { name: 'USD Coin', version: '2' },
         ...acceptOverrides
       }

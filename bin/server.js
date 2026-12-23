@@ -63,6 +63,9 @@ class Server {
       // Create a Koa instance.
       const app = new Koa()
       app.keys = [this.config.session]
+      // Trust X-Forwarded-Proto from the local nginx reverse proxy so the x402
+      // middleware builds https:// resource URLs instead of http://.
+      app.proxy = true
 
       if (!this.config.noMongo) {
         // Connect to the Mongo Database.

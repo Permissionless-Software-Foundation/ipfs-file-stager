@@ -21,7 +21,9 @@ import { createCidSizeResolver, readUseCases } from '../lib/x402/cid-size-resolv
 import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 
 const DEFAULT_DESCRIPTION = 'Access to protected ipfs-file-stager resources'
-const DEFAULT_TIMEOUT_SECONDS = 120
+// Matches the nginx proxy timeout (600s): the sync fallback worst case is
+// ~475s, while the async 202 path completes in ~17s.
+const DEFAULT_TIMEOUT_SECONDS = 600
 
 // Canonical Base USDC contracts, used only when X402_USDC_ASSET is unset. The
 // price returned by DynamicPrice carries an explicit AssetAmount, so a wrong
@@ -446,6 +448,7 @@ export function getX402Settings () {
     primaryFacilitator: config.x402?.primaryFacilitator || 'cdp',
     network: config.x402?.network,
     usdcPayToAddress: config.x402?.usdcPayToAddress,
+    usdcPerMb: config.x402?.usdcPerMb,
     minChargeUsdc: config.x402?.minChargeUsdc,
     spotRateUrl: config.x402?.spotRateUrl,
     spotBuffer: config.x402?.spotBuffer,
@@ -462,6 +465,7 @@ export function getX402WellKnownManifest (apiPrefix) {
 
   const payTo = getX402PayTo()
   const minChargeUsdc = config.x402?.minChargeUsdc
+  const usdcPerMb = config.x402?.usdcPerMb ?? 0.02
 
   let eip712Extra = {}
   try {
@@ -491,7 +495,7 @@ export function getX402WellKnownManifest (apiPrefix) {
               dynamic: true,
               minimum: minChargeUsdc,
               currency: 'USDC',
-              description: 'council satsPerMb x ceil(bytes/1MB), converted at the BCH/USD spot rate with buffer'
+              description: `USDC ${usdcPerMb}/MB pro-rated by bytes (min ${minChargeUsdc} USDC), floored at the PS010 BCH sats cost cover`
             },
             payTo,
             maxTimeoutSeconds: DEFAULT_TIMEOUT_SECONDS,

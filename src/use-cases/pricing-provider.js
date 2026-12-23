@@ -6,23 +6,27 @@
   GET {pinServiceUrl}/ipfs/payment-address -> { address, satsPerMb }). No sats
   value is ever hardcoded here.
 
-  Converts the council sats quote into USDC for x402 (Base) using a spot-rate
-  price-API conversion + configurable buffer, with a minimum charge floor. Both the sats/MB
-  rate and the spot rate are cached with a short TTL so a route's DynamicPrice
-  function does not hammer the upstreams on every request.
+  Pricing policy (Chris decision 2026-12-23):
+    - BCH side stays true to PS010: requiredSatsBCH({ fileSizeBytes, satsPerMb })
+      pro-rates by bytes with the PS010 100 KB/dust floor.
+    - USDC side is a pro-rated USD-per-MB meter: (bytes / 1MB) * usdcPerMb
+      (default $0.02/MB), rounded UP to 6-decimal atomic units, with the
+      minChargeUsdc floor (default $0.01). No whole-MB cliff.
+    - Never lose money: the x402 required amount (computeRequiredUsdcAtomic) is
+      max(USDC meter, usdcForSats(requiredSatsBCH)), so the PS010 BCH cost
+      cover wins whenever it is higher.
+    - usdcForSats() converts a sats amount to USDC using the BCH/USD spot rate
+      + spotBuffer (with the min charge), and supplies that cost-cover floor.
 
-  Quote math (see plans/handoffs/w1-council-pricing-design-note.md):
-    sats   = max(satsPerMb x ceil(bytes / 1MB), DUST_FLOOR_SATS)
-    usd    = (sats / 1e8) x usdPerBch x spotBuffer
-    usdc   = max(usd, minChargeUsdc), rounded UP to 6-decimal atomic units
+  Both the sats/MB rate and the spot rate are cached with a short TTL so a
+  route's DynamicPrice function does not hammer the upstreams on every request.
 */
 
 import axios from 'axios'
 import config from '../../config/index.js'
+import { resolveRequiredSatsBCH } from '../lib/x402/quote.js'
 
 const BYTES_PER_MB = 1000000
-// BCH dust limit. A quote below this can never be paid on-chain (PS010 §3).
-const DUST_FLOOR_SATS = 546
 const USDC_DECIMALS = 6
 const USDC_SCALE = 10 ** USDC_DECIMALS
 
@@ -65,6 +69,8 @@ export class PricingProvider {
     // pin-service quote path (and tests can stub it).
     this.getQuoteFn = localConfig.getQuote || null
     this.nowFn = localConfig.nowFn || (() => Date.now())
+    // PS010 fee schedule. Injected for tests, otherwise psffpp's helper.
+    this.requiredSatsBCH = localConfig.requiredSatsBCH || resolveRequiredSatsBCH()
 
     // Caches: { value, expiresAt }
     this.satsCache = null
@@ -207,7 +213,13 @@ export class PricingProvider {
     }
   }
 
-  // Full quote for a byte size: council sats -> USDC.
+  // Full quote for a byte size.
+  //
+  // satsRequired is the pro-rated PS010 fee schedule (what the BCH side will
+  // actually pay). The USDC meter is (bytes / 1MB) * usdcPerMb, rounded UP to
+  // 6-decimal atomic units and floored at minChargeUsdc. The PS010 cost-cover
+  // floor is applied by computeRequiredUsdcAtomic() as max(usdcAtomic,
+  // usdcForSats(satsRequired)).
   async priceRequestBytes (fileSizeBytes) {
     if (
       typeof fileSizeBytes !== 'number' ||
@@ -217,13 +229,38 @@ export class PricingProvider {
       throw new Error('priceRequestBytes() requires a finite number >= 0')
     }
 
+    const x402 = this._x402Config()
     const satsPerMb = await this.getSatsPerMb()
+
+    // Legacy informational whole-MB count; pricing is now pro-rated by bytes.
     const mbUnits = Math.max(1, Math.ceil(fileSizeBytes / BYTES_PER_MB))
-    const meteredSats = satsPerMb * mbUnits
-    const satsRequired = Math.max(meteredSats, DUST_FLOOR_SATS)
+
+    const requiredSatsBCH = this.requiredSatsBCH || resolveRequiredSatsBCH()
+    if (typeof requiredSatsBCH !== 'function') {
+      throw new Error('The installed psffpp library does not implement requiredSatsBCH(). Update the psffpp dependency.')
+    }
+
+    const meteredSats = Math.ceil((fileSizeBytes * satsPerMb) / BYTES_PER_MB)
+    const satsRequired = requiredSatsBCH({ fileSizeBytes, satsPerMb })
     const dustFloorApplied = satsRequired > meteredSats
 
-    const conversion = await this.usdcForSats(satsRequired)
+    const usdcPerMbRaw = Number(x402.usdcPerMb)
+    const usdcPerMb = Number.isFinite(usdcPerMbRaw) && usdcPerMbRaw > 0 ? usdcPerMbRaw : 0.02
+    const minChargeRaw = Number(x402.minChargeUsdc)
+    const minChargeUsdc = Number.isFinite(minChargeRaw) && minChargeRaw > 0 ? minChargeRaw : 0.01
+
+    // Exact integer math: convert the per-MB price to atomic units per MB once
+    // (20000 for the default $0.02/MB), then pro-rate by bytes:
+    //   atomic = ceil(bytes * atomicPerMb / 1e6)   (== ceil(bytes / 50) at $0.02/MB)
+    // No float step: 0.02 * 1.2e6 is 24000.000000000004 in IEEE-754, and a
+    // naive ceil(x * 1e6) / 1e6 would quote 24001 instead of 24000.
+    const usdcPerMbAtomic = Math.round(usdcPerMb * USDC_SCALE)
+    const meteredUsdcAtomic = Math.max(1, Math.ceil((fileSizeBytes * usdcPerMbAtomic) / USDC_SCALE))
+    const minChargeAtomic = Math.max(1, Math.round(minChargeUsdc * USDC_SCALE))
+
+    const usdcAtomic = String(Math.max(meteredUsdcAtomic, minChargeAtomic))
+    const minChargeApplied = meteredUsdcAtomic < minChargeAtomic
+    const usdc = Number(usdcAtomic) / USDC_SCALE
 
     return {
       fileSizeBytes,
@@ -232,7 +269,13 @@ export class PricingProvider {
       meteredSats,
       satsRequired,
       dustFloorApplied,
-      ...conversion
+      usdcPerMb,
+      minChargeUsdc,
+      minChargeApplied,
+      usdc,
+      usdcAtomic,
+      // Kept for backward compatibility with the old usdcForSats() spread.
+      sats: satsRequired
     }
   }
 

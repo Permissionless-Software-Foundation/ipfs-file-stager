@@ -34,6 +34,18 @@ function ensureExpressResponse (res) {
   res.__x402Patched = true
 }
 
+function resolveForwardedProto (ctx) {
+  const headers = ctx.req?.headers
+  let raw = headers ? headers['x-forwarded-proto'] : undefined
+  if (raw === undefined && typeof ctx.get === 'function') {
+    raw = ctx.get('x-forwarded-proto')
+  }
+  if (Array.isArray(raw)) raw = raw[0]
+  if (typeof raw !== 'string') return undefined
+  const first = raw.split(',')[0].trim().toLowerCase()
+  return first || undefined
+}
+
 export function x402ExpressReqBridge () {
   return async (ctx, next) => {
     ensureExpressResponse(ctx.res)
@@ -45,7 +57,12 @@ export function x402ExpressReqBridge () {
     req.query = request.query
     req.body = request.body
     if (!req.originalUrl) req.originalUrl = request.originalUrl || ctx.url
-    if (!req.protocol) req.protocol = request.protocol
+    // Behind nginx the Koa request.protocol is http unless app.proxy is set;
+    // prefer the first X-Forwarded-Proto value for the 402 resource URL. This
+    // is display-only, never used for trust or security decisions.
+    const forwardedProto = resolveForwardedProto(ctx)
+    if (forwardedProto) req.protocol = forwardedProto
+    else if (!req.protocol) req.protocol = request.protocol
     if (!req.host) req.host = request.host
     if (!req.locals) req.locals = {}
 

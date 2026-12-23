@@ -53,7 +53,8 @@ describe('#x402CidSizeGuardMiddleware', () => {
     assert.deepEqual(ctx.body, {
       success: false,
       status: 409,
-      message: `Could not determine the size of CID ${CID}; no payment taken — retry shortly.`
+      code: 'CID_NOT_STAGED',
+      message: `CID ${CID} is not staged (size unknown) — POST /ipfs/upload first, then request a quote. No payment taken.`
     })
     assert.isUndefined(ctx.headers['payment-required'], 'no PAYMENT-REQUIRED header')
     assert.isUndefined(ctx.headers['x-payment-required'])
@@ -73,6 +74,7 @@ describe('#x402CidSizeGuardMiddleware', () => {
     assert.equal(ctx.status, 409)
     assert.isFalse(ctx.body.success)
     assert.equal(ctx.body.status, 409)
+    assert.equal(ctx.body.code, 'CID_NOT_STAGED')
     assert.include(ctx.body.message, CID)
     assert.isUndefined(ctx.headers['payment-required'])
   })
@@ -87,6 +89,7 @@ describe('#x402CidSizeGuardMiddleware', () => {
     assert.isFalse(nextCalled)
     assert.equal(ctx.status, 409)
     assert.equal(ctx.body.status, 409)
+    assert.equal(ctx.body.code, 'CID_NOT_STAGED')
     assert.isUndefined(ctx.headers['payment-required'])
   })
 

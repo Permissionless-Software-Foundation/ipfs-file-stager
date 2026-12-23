@@ -112,4 +112,46 @@ describe('#x402ExpressReqBridge', () => {
     assert.strictEqual(res.status, status1)
     assert.strictEqual(res.json, json1)
   })
+
+  function makeProtoCtx (headers, requestProtocol = 'http') {
+    const ctx = {
+      path: '/ipfs/x',
+      url: '/ipfs/x',
+      get: (name) => {
+        const key = String(name).toLowerCase()
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() === key) return v
+        }
+        return undefined
+      },
+      request: {
+        query: {},
+        body: {},
+        originalUrl: '/ipfs/x',
+        protocol: requestProtocol,
+        host: 'example.com'
+      },
+      req: { headers }
+    }
+    ctx.res = { getHeader: () => undefined, setHeader: () => {}, end: () => {} }
+    return ctx
+  }
+
+  it('uses x-forwarded-proto (first value, trimmed, lowercased) for req.protocol', async () => {
+    const ctx = makeProtoCtx({ 'x-forwarded-proto': '  HTTPS , http ' })
+    await x402ExpressReqBridge()(ctx, () => Promise.resolve())
+    assert.equal(ctx.req.protocol, 'https')
+  })
+
+  it('uses a single x-forwarded-proto value', async () => {
+    const ctx = makeProtoCtx({ 'x-forwarded-proto': 'https' })
+    await x402ExpressReqBridge()(ctx, () => Promise.resolve())
+    assert.equal(ctx.req.protocol, 'https')
+  })
+
+  it('falls back to request.protocol when x-forwarded-proto is absent', async () => {
+    const ctx = makeProtoCtx({}, 'https')
+    await x402ExpressReqBridge()(ctx, () => Promise.resolve())
+    assert.equal(ctx.req.protocol, 'https')
+  })
 })

@@ -12,7 +12,7 @@ describe('#config/env/common x402 env parsing', () => {
     'X402_ENABLED', 'X402_BAZAAR_ENABLED', 'X402_NETWORK', 'x402_FACILITATOR_URL',
     'PRIMARY_FACILITATOR', 'ACTIVE_FACILITATORS', 'PAYAI_FACILITATOR_URL',
     'X402_USDC_PAYTO_ADDRESS', 'X402_USDC_ASSET', 'X402_SPOT_RATE_URL',
-    'X402_SPOT_BUFFER', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
+    'X402_SPOT_BUFFER', 'X402_USDC_PER_MB', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
     'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX',
     'X402_CLAIM_FEE_RATE', 'X402_UTXO_CONSUMER_URLS', 'X402_BCH_API_URL',
     'X402_PENDING_CLAIM_DEDUPE_TTL_MS', 'X402_ASYNC_CLAIM',
@@ -111,6 +111,7 @@ describe('#config/env/common x402 env parsing', () => {
     delete process.env.X402_USDC_PAYTO_ADDRESS
     delete process.env.X402_SPOT_RATE_URL
     delete process.env.X402_SPOT_BUFFER
+    delete process.env.X402_USDC_PER_MB
     delete process.env.X402_MIN_CHARGE_USDC
     delete process.env.X402_ROUTE_PATTERN
     delete process.env.API_PREFIX
@@ -121,6 +122,7 @@ describe('#config/env/common x402 env parsing', () => {
       'https://bch.fullstack.cash/v6/price/bchusd'
     )
     assert.equal(defaults.x402.spotBuffer, 1.1)
+    assert.equal(defaults.x402.usdcPerMb, 0.02)
     assert.equal(defaults.x402.minChargeUsdc, 0.01)
     assert.equal(defaults.x402.routePattern, '')
     assert.equal(defaults.apiPrefix, '/ipfs')
@@ -128,6 +130,7 @@ describe('#config/env/common x402 env parsing', () => {
     process.env.X402_USDC_PAYTO_ADDRESS = ' 0x' + '1'.repeat(40) + ' '
     process.env.X402_SPOT_RATE_URL = 'https://price-api.example/spot'
     process.env.X402_SPOT_BUFFER = '1.25'
+    process.env.X402_USDC_PER_MB = '0.03'
     process.env.X402_MIN_CHARGE_USDC = '0.05'
     process.env.X402_ROUTE_PATTERN = 'POST /ipfs/generatePinClaim'
     process.env.API_PREFIX = '/ipfs'
@@ -135,16 +138,19 @@ describe('#config/env/common x402 env parsing', () => {
     assert.equal(custom.x402.usdcPayToAddress, '0x' + '1'.repeat(40))
     assert.equal(custom.x402.spotRateUrl, 'https://price-api.example/spot')
     assert.equal(custom.x402.spotBuffer, 1.25)
+    assert.equal(custom.x402.usdcPerMb, 0.03)
     assert.equal(custom.x402.minChargeUsdc, 0.05)
     assert.equal(custom.x402.routePattern, 'POST /ipfs/generatePinClaim')
   })
 
   it('invalid numeric pricing envs fall back to defaults', async () => {
     process.env.X402_SPOT_BUFFER = 'NaN'
+    process.env.X402_USDC_PER_MB = '-0.02'
     process.env.X402_MIN_CHARGE_USDC = '-1'
     process.env.X402_PRICING_CACHE_TTL = 'abc'
     const c = await load('pricing-bad')
     assert.equal(c.x402.spotBuffer, 1.1)
+    assert.equal(c.x402.usdcPerMb, 0.02)
     assert.equal(c.x402.minChargeUsdc, 0.01)
     assert.equal(c.x402.pricingCacheTtlSeconds, 60)
   })
@@ -199,6 +205,33 @@ describe('#config/env/common x402 env parsing', () => {
     const off = await load('async-off')
     assert.isFalse(off.x402.asyncClaimEnabled)
     assert.equal(off.x402.asyncClaimStartDelayMs, 0)
+  })
+
+  it('reads X402_USDC_PER_MB with a 0.02 default and override', async () => {
+    delete process.env.X402_USDC_PER_MB
+    const defaults = await load('usdc-per-mb-default')
+    assert.equal(defaults.x402.usdcPerMb, 0.02)
+
+    process.env.X402_USDC_PER_MB = '0.035'
+    const custom = await load('usdc-per-mb-custom')
+    assert.equal(custom.x402.usdcPerMb, 0.035)
+
+    process.env.X402_USDC_PER_MB = 'not-a-number'
+    const bad = await load('usdc-per-mb-bad')
+    assert.equal(bad.x402.usdcPerMb, 0.02)
+  })
+
+  it('getX402Settings exposes usdcPerMb', async () => {
+    const { getX402Settings } = await import('../../../src/config/x402.js')
+    const configMod = (await import('../../../config/index.js')).default
+    const origX402 = { ...configMod.x402 }
+    try {
+      configMod.x402 = { ...origX402, usdcPerMb: 0.025 }
+      const settings = getX402Settings()
+      assert.equal(settings.usdcPerMb, 0.025)
+    } finally {
+      configMod.x402 = origX402
+    }
   })
 
   it('getX402Settings exposes asyncClaim and asyncClaimStartDelayMs', async () => {

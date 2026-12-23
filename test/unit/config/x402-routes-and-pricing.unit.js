@@ -79,6 +79,7 @@ describe('#x402 buildX402Routes / manifest / getX402AgentAuthPricing / createAut
     assert.equal(key, 'POST /ipfs/generatePinClaim')
     assert.isArray(entry.accepts)
     assert.equal(entry.accepts[0].scheme, 'exact')
+    assert.equal(entry.accepts[0].maxTimeoutSeconds, 600)
     assert.isFunction(entry.accepts[0].price, 'price must be a DynamicPrice function')
     assert.isFunction(entry.accepts[0].payTo, 'payTo must be a DynamicPayTo function')
   })
@@ -261,6 +262,7 @@ describe('#x402 buildX402Routes / manifest / getX402AgentAuthPricing / createAut
     assert.equal(accepts.payTo, GOOD_ALT)
     assert.isTrue(accepts.price.dynamic)
     assert.equal(accepts.price.minimum, 0.01)
+    assert.equal(accepts.maxTimeoutSeconds, 600)
   })
 
   it('getX402AgentAuthPricing returns null when x402 disabled', () => {
