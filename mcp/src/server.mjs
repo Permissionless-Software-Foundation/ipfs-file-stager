@@ -321,7 +321,7 @@ server.tool(
       availability,
       pin,
       retrieval_url: retrievalUrl(cid),
-      note: 'two stages: claim settled means the claim is on-chain; availability is the pin service downloading the bytes — data_pinned false with next_retry_at means it is queued/retrying (a failed download backs off ~10 min), and the gateway may hang without bytes until it succeeds. valid_claim null = not evaluated yet, only false = rejected; availability null = pin-status lookup failed (see pin). A fetch + sha256 is the only proof.'
+      note: 'two stages: claim settled means the claim is on-chain; availability is the pin service downloading the bytes — data_pinned false with next_retry_at means it is queued/retrying (clean path ~4 min; a failed download backs off ~10 min). Only data_pinned true proves the pin: a fetch can succeed from the staging node before any pin exists, and can hang after a claim settles — it proves retrievability from that endpoint, not durability. valid_claim null = not evaluated yet, only false = rejected; availability null = pin-status lookup failed (see pin).'
     }
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
   }
