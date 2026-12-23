@@ -60,6 +60,7 @@ amount   = max(usd, 0.01) USDC, rounded UP to 6 decimals
 ```
 
 **Measured quotes, 2026-12-23 (same code, satsPerMb 5700, spot ≈ $182):**
+_(quotes measured 2026-12-23 at commit `3d2690b7`; re-measure after any pricing change)_
 
 | file size | mbUnits | sats | quoted USDC |
 |---|---|---|---|
