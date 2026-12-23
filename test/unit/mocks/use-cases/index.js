@@ -85,6 +85,10 @@ class IpfsUseCaseMock {
   async generatePinClaim() {
     return {}
   }
+
+  async getClaimStatus() {
+    return null
+  }
 }
 
 class UseCasesMock {

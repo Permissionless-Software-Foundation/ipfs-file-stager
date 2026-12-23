@@ -42,6 +42,7 @@ class IpfsRESTControllerLib {
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
+    this.getClaimStatus = this.getClaimStatus.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
   }
 
@@ -428,9 +429,35 @@ class IpfsRESTControllerLib {
         x402Payment
       })
 
+      // Async paid-pin-claim flow: 202 Accepted when the funding tx was
+      // broadcast and the claim was durably queued in the background; 200 for
+      // the sync path (and for the alreadyPinned/claimPending dedupe echoes).
+      ctx.status = result && result.claimPending === true ? 202 : 200
       ctx.body = result
     } catch (err) {
       console.error('Error in ipfs/controller.js/generatePinClaim(): ', err)
+      this.handleError(ctx, err)
+    }
+  }
+
+  // Read-only claim-status lookup backed by the settlement ledger
+  // (GET /ipfs/claim-status/:cid). Public: no payment header required. Returns
+  // 404 when the ledger has no funded claim record for the CID.
+  async getClaimStatus (ctx) {
+    try {
+      const cid = ctx.params?.cid
+
+      const result = await this.useCases.ipfs.getClaimStatus({ cid })
+
+      if (!result) {
+        const err = new Error(`No claim record for CID ${cid}`)
+        err.status = 404
+        throw err
+      }
+
+      ctx.body = result
+    } catch (err) {
+      wlogger.error('Error in ipfs/controller.js/getClaimStatus(): ', err)
       this.handleError(ctx, err)
     }
   }

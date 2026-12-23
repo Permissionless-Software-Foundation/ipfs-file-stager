@@ -77,7 +77,8 @@ describe('#x402PinDedupeMiddleware', () => {
       alreadyPinned: false,
       claimPending: true,
       cid: CID,
-      claimTxid
+      claimTxid,
+      paymentTxid: 'ab'.repeat(32)
     })
     // No payment challenge / settlement response headers are set, and no
     // PAYMENT-SIGNATURE header was present on the request.
@@ -87,6 +88,65 @@ describe('#x402PinDedupeMiddleware', () => {
     assert.notInclude(headerKeys, 'payment-response')
     assert.notProperty(ctx.request, 'headers')
     assert.isTrue(checkStub.calledOnceWith({ cid: CID }))
+  })
+
+  it('returns 200 for a claim_pending record (paymentTxid, no claimTxid) without charging', async () => {
+    const paymentTxid = 'ab'.repeat(32)
+    const checkStub = sandbox.stub().resolves({
+      alreadyPinned: false,
+      claimPending: true,
+      cid: CID,
+      paymentTxid
+    })
+    const mw = createX402PinDedupeMiddleware({
+      config: { apiPrefix: '/ipfs' },
+      useCases: { ipfs: { checkAlreadyPinned: checkStub } }
+    })
+    const ctx = makeCtx()
+    let nextCalled = false
+
+    await mw(ctx, async () => { nextCalled = true })
+
+    assert.isFalse(nextCalled)
+    assert.equal(ctx.status, 200)
+    assert.deepEqual(ctx.body, {
+      success: true,
+      alreadyPinned: false,
+      claimPending: true,
+      cid: CID,
+      paymentTxid
+    })
+    assert.notProperty(ctx.body, 'claimTxid')
+  })
+
+  it('returns 200 with claimFailed for a claim-phase failed record without charging', async () => {
+    const paymentTxid = 'ab'.repeat(32)
+    const checkStub = sandbox.stub().resolves({
+      alreadyPinned: false,
+      claimPending: true,
+      claimFailed: true,
+      cid: CID,
+      paymentTxid
+    })
+    const mw = createX402PinDedupeMiddleware({
+      config: { apiPrefix: '/ipfs' },
+      useCases: { ipfs: { checkAlreadyPinned: checkStub } }
+    })
+    const ctx = makeCtx()
+    let nextCalled = false
+
+    await mw(ctx, async () => { nextCalled = true })
+
+    assert.isFalse(nextCalled)
+    assert.equal(ctx.status, 200)
+    assert.deepEqual(ctx.body, {
+      success: true,
+      alreadyPinned: false,
+      claimPending: true,
+      cid: CID,
+      paymentTxid,
+      claimFailed: true
+    })
   })
 
   it('falls through to the paid path for a fresh CID (no pin record)', async () => {

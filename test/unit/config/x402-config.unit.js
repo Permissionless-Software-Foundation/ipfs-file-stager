@@ -15,7 +15,8 @@ describe('#config/env/common x402 env parsing', () => {
     'X402_SPOT_BUFFER', 'X402_MIN_CHARGE_USDC', 'X402_ROUTE_PATTERN',
     'X402_PRICING_CACHE_TTL', 'X402_SPOT_CACHE_TTL', 'API_PREFIX',
     'X402_CLAIM_FEE_RATE', 'X402_UTXO_CONSUMER_URLS', 'X402_BCH_API_URL',
-    'X402_PENDING_CLAIM_DEDUPE_TTL_MS'
+    'X402_PENDING_CLAIM_DEDUPE_TTL_MS', 'X402_ASYNC_CLAIM',
+    'X402_ASYNC_CLAIM_START_DELAY_MS'
   ]
   const saved = {}
 
@@ -174,6 +175,55 @@ describe('#config/env/common x402 env parsing', () => {
     process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS = 'not-a-number'
     const bad = await load('pending-ttl-bad')
     assert.equal(bad.x402.pendingClaimDedupeTtlMs, 2 * 60 * 60 * 1000)
+  })
+
+  it('reads X402_ASYNC_CLAIM (default false) and X402_ASYNC_CLAIM_START_DELAY_MS', async () => {
+    delete process.env.X402_ASYNC_CLAIM
+    delete process.env.X402_ASYNC_CLAIM_START_DELAY_MS
+    const defaults = await load('async-default')
+    assert.isFalse(defaults.x402.asyncClaimEnabled)
+    assert.equal(defaults.x402.asyncClaimStartDelayMs, 1500)
+
+    process.env.X402_ASYNC_CLAIM = 'true'
+    process.env.X402_ASYNC_CLAIM_START_DELAY_MS = '250'
+    const custom = await load('async-custom')
+    assert.isTrue(custom.x402.asyncClaimEnabled)
+    assert.equal(custom.x402.asyncClaimStartDelayMs, 250)
+
+    process.env.X402_ASYNC_CLAIM = 'off'
+    process.env.X402_ASYNC_CLAIM_START_DELAY_MS = '0'
+    const off = await load('async-off')
+    assert.isFalse(off.x402.asyncClaimEnabled)
+    assert.equal(off.x402.asyncClaimStartDelayMs, 0)
+  })
+
+  it('getX402Settings exposes asyncClaim and asyncClaimStartDelayMs', async () => {
+    const { getX402Settings, isAsyncClaimEnabled } = await import('../../../src/config/x402.js')
+    const configMod = (await import('../../../config/index.js')).default
+    const origX402 = { ...configMod.x402 }
+    const prevEnv = process.env.X402_ASYNC_CLAIM
+    try {
+      delete process.env.X402_ASYNC_CLAIM
+      configMod.x402 = { ...origX402, asyncClaimEnabled: false, asyncClaimStartDelayMs: 1500 }
+      let settings = getX402Settings()
+      assert.isFalse(settings.asyncClaim)
+      assert.equal(settings.asyncClaimStartDelayMs, 1500)
+      assert.isFalse(isAsyncClaimEnabled(configMod))
+
+      configMod.x402 = { ...origX402, asyncClaimEnabled: true, asyncClaimStartDelayMs: 500 }
+      settings = getX402Settings()
+      assert.isTrue(settings.asyncClaim)
+      assert.equal(settings.asyncClaimStartDelayMs, 500)
+      assert.isTrue(isAsyncClaimEnabled(configMod))
+
+      // Env override wins over config.
+      process.env.X402_ASYNC_CLAIM = 'false'
+      assert.isFalse(isAsyncClaimEnabled(configMod))
+    } finally {
+      configMod.x402 = origX402
+      if (prevEnv === undefined) delete process.env.X402_ASYNC_CLAIM
+      else process.env.X402_ASYNC_CLAIM = prevEnv
+    }
   })
 
   it('reads X402_UTXO_CONSUMER_URLS with consumer-api defaults and keeps fulcrum as last resort', async () => {

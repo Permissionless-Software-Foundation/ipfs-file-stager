@@ -79,6 +79,12 @@ function parsePositiveNumber (value, defaultValue) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue
 }
 
+function parseNonNegativeNumber (value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultValue
+}
+
 // Parse a CSV list of positive integers (e.g. '5000,30000,90000'). Returns the
 // default array when the value is unset, blank, or contains no usable entries.
 function parsePositiveNumberList (value, defaultValue) {
@@ -214,6 +220,16 @@ const x402Defaults = {
   pendingClaimDedupeTtlMs: parsePositiveNumber(
     process.env.X402_PENDING_CLAIM_DEDUPE_TTL_MS,
     2 * 60 * 60 * 1000
+  ),
+
+  // Async paid-pin-claim flow (Option B: fund sync, claim async). Default OFF:
+  // flag-off keeps the existing sync generatePinClaim path unchanged.
+  asyncClaimEnabled: normalizeBoolean(process.env.X402_ASYNC_CLAIM, false),
+  // Optional delay (ms) before the background claim starts, giving the x402
+  // middleware's processSettlement() time to finish. 0 disables the delay.
+  asyncClaimStartDelayMs: parseNonNegativeNumber(
+    process.env.X402_ASYNC_CLAIM_START_DELAY_MS,
+    1500
   ),
 
   // Bounded retry of the pin-claim call after the BCH funding broadcast.

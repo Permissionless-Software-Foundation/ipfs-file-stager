@@ -21,6 +21,7 @@ import { CID } from 'multiformats/cid'
 import config from '../../config/index.js'
 import { PricingProvider } from './pricing-provider.js'
 import { SettlementLedger } from './settlement-ledger.js'
+import { X402ClaimRunner } from './x402-claim-runner.js'
 import {
   validatePaymentCoversQuote,
   paymentRequiredError
@@ -99,6 +100,9 @@ class IpfsUseCases {
     this._prefetchClaimUtxos = this._prefetchClaimUtxos.bind(this)
     this._createPinClaimBCHWithPrefetchedUtxos = this._createPinClaimBCHWithPrefetchedUtxos.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
+    this.getClaimStatus = this.getClaimStatus.bind(this)
+    this._isAsyncClaimEnabled = this._isAsyncClaimEnabled.bind(this)
+    this._getClaimRunner = this._getClaimRunner.bind(this)
     this._logPinClaimTiming = this._logPinClaimTiming.bind(this)
     this.checkAlreadyPinned = this.checkAlreadyPinned.bind(this)
     this._getPinRecord = this._getPinRecord.bind(this)
@@ -763,11 +767,16 @@ class IpfsUseCases {
 
   // Timestamp (ms) of a settlement ledger record: the settle time is when the
   // claimTxid was recorded, so prefer settledAt, then the other lifecycle
-  // stamps. Returns null when no usable timestamp is present.
+  // stamps. A claim_pending record prefers claimPendingAt (when the pending
+  // state was entered). Returns null when no usable timestamp is present.
   _pendingClaimTimestampMs (record) {
     if (!record || typeof record !== 'object') return null
 
-    for (const field of ['settledAt', 'consumedAt', 'updatedAt', 'createdAt']) {
+    const fields = record.status === 'claim_pending'
+      ? ['claimPendingAt', 'updatedAt', 'createdAt']
+      : ['settledAt', 'failedAt', 'claimPendingAt', 'consumedAt', 'updatedAt', 'createdAt']
+
+    for (const field of fields) {
       const value = record[field]
       if (!value) continue
       const ms = value instanceof Date ? value.getTime() : new Date(value).getTime()
@@ -777,11 +786,12 @@ class IpfsUseCases {
     return null
   }
 
-  // Look for our own recent settled claim for this CID in the settlement
-  // ledger. A settled record with a claimTxid inside the dedupe TTL window
-  // means this stager already broadcast a pin claim for the CID; the
-  // pin-service simply has not confirmed/validated it yet, so a second request
-  // must not be charged again.
+  // Look for our own recent claim for this CID in the settlement ledger inside
+  // the pending-claim dedupe TTL window, so a second request is never charged
+  // again:
+  //   - settled (+ claimTxid): broadcast-but-unconfirmed claim
+  //   - claim_pending: async claim queued/in flight (no claimTxid yet)
+  //   - failed (claim phase / consumed): funded but unclaimed; echo claimFailed
   //
   // Fail-open: any ledger error (or no matching record) returns null, exactly
   // as the pre-check behaved before.
@@ -793,7 +803,9 @@ class IpfsUseCases {
       const ledger = this.settlementLedger
       if (!ledger || typeof ledger.findByCid !== 'function') return null
 
-      const records = await ledger.findByCid(cid, { status: 'settled' })
+      const records = await ledger.findByCid(cid, {
+        status: { $in: ['settled', 'claim_pending', 'failed'] }
+      })
       if (!Array.isArray(records) || records.length === 0) return null
 
       const ttlMs = this._getPendingClaimDedupeTtlMs()
@@ -802,11 +814,31 @@ class IpfsUseCases {
 
       for (const record of records) {
         if (!record || typeof record !== 'object') continue
-        if (record.status !== 'settled') continue
         if (record.cid && record.cid !== cid) continue
 
-        const claimTxid = typeof record.claimTxid === 'string' ? record.claimTxid.trim() : ''
-        if (!claimTxid) continue
+        const paymentTxid = typeof record.paymentTxid === 'string'
+          ? record.paymentTxid.trim()
+          : ''
+
+        let candidate = null
+
+        if (record.status === 'settled') {
+          const claimTxid = typeof record.claimTxid === 'string' ? record.claimTxid.trim() : ''
+          if (!claimTxid) continue
+          candidate = { kind: 'settled', rank: 3, claimTxid, paymentTxid }
+        } else if (record.status === 'claim_pending') {
+          // The claim has not been broadcast yet: no claimTxid.
+          candidate = { kind: 'pending', rank: 2, claimTxid: '', paymentTxid }
+        } else if (
+          record.status === 'failed' &&
+          (record.failurePhase === 'claim' || record.consumed === true) &&
+          paymentTxid
+        ) {
+          // Funded but unclaimed: USDC already settled, never charge again.
+          candidate = { kind: 'failed', rank: 1, claimTxid: '', paymentTxid }
+        } else {
+          continue
+        }
 
         const ts = this._pendingClaimTimestampMs(record)
         if (ts === null) continue
@@ -814,11 +846,8 @@ class IpfsUseCases {
         // Older than the window: the claim would long since be confirmed or gone.
         if (now - ts > ttlMs) continue
 
-        if (!match || ts > match.ts) {
-          const paymentTxid = typeof record.paymentTxid === 'string'
-            ? record.paymentTxid.trim()
-            : ''
-          match = { ts, claimTxid, paymentTxid: paymentTxid || undefined }
+        if (!match || ts > match.ts || (ts === match.ts && candidate.rank > match.rank)) {
+          match = { ts, ...candidate }
         }
       }
 
@@ -827,10 +856,11 @@ class IpfsUseCases {
       const result = {
         alreadyPinned: false,
         claimPending: true,
-        cid,
-        claimTxid: match.claimTxid
+        cid
       }
+      if (match.claimTxid) result.claimTxid = match.claimTxid
       if (match.paymentTxid) result.paymentTxid = match.paymentTxid
+      if (match.kind === 'failed') result.claimFailed = true
 
       return result
     } catch (err) {
@@ -838,6 +868,72 @@ class IpfsUseCases {
       console.error(`[x402] pending-claim dedupe lookup failed for ${cid}: ${err.message || err}`)
       return null
     }
+  }
+
+  // Read-only claim status for a CID, backed by the settlement ledger
+  // (GET /ipfs/claim-status/:cid). No pin-service round trip: O(1) ledger read.
+  // Returns null when there is no funded claim record for the CID (404).
+  async getClaimStatus (inObj = {}) {
+    const { cid } = inObj
+    if (!cid || typeof cid !== 'string') return null
+
+    const ledger = this.settlementLedger
+    if (!ledger || typeof ledger.findClaimByCid !== 'function') return null
+
+    const record = await ledger.findClaimByCid(cid)
+    if (!record || typeof record !== 'object') return null
+
+    const paymentTxid = typeof record.paymentTxid === 'string'
+      ? record.paymentTxid.trim()
+      : ''
+    if (!paymentTxid) return null
+
+    if (record.status === 'settled') {
+      const result = { status: 'settled', cid, paymentTxid }
+      const claimTxid = typeof record.claimTxid === 'string' ? record.claimTxid.trim() : ''
+      if (claimTxid) result.claimTxid = claimTxid
+      return result
+    }
+
+    if (record.status === 'failed') {
+      return {
+        status: 'failed',
+        cid,
+        paymentTxid,
+        error: record.lastError || null
+      }
+    }
+
+    if (record.status === 'claim_pending' || record.status === 'verify') {
+      return { status: 'pending', cid, paymentTxid }
+    }
+
+    return null
+  }
+
+  // Flag gate for the async paid-pin-claim flow. Env is read per call (so a
+  // restart-only flip is enough and tests can toggle it); falls back to
+  // config.x402.asyncClaimEnabled. Default off.
+  _isAsyncClaimEnabled () {
+    const raw = process.env.X402_ASYNC_CLAIM
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      const normalized = String(raw).trim().toLowerCase()
+      if (['false', '0', 'no', 'off'].includes(normalized)) return false
+      if (['true', '1', 'yes', 'on'].includes(normalized)) return true
+    }
+    return Boolean(this.config?.x402?.asyncClaimEnabled)
+  }
+
+  // Lazily create the background claim runner when one was not injected (unit
+  // tests constructing IpfsUseCases directly).
+  _getClaimRunner () {
+    if (this.claimRunner) return this.claimRunner
+    this.claimRunner = new X402ClaimRunner({
+      ipfsUseCases: this,
+      settlementLedger: this.settlementLedger,
+      config: this.config
+    })
+    return this.claimRunner
   }
 
   // Generate a Pin Claim for a file paid for over x402 (USDC on Base).
@@ -892,7 +988,7 @@ class IpfsUseCases {
               )
             }
           }
-          console.log(`[x402] CID ${cid} has a pending pin claim (${alreadyPinned.claimTxid}); returning claimPending without charging.`)
+          console.log(`[x402] CID ${cid} has a pending pin claim (${alreadyPinned.claimTxid || alreadyPinned.paymentTxid || 'in progress'}); returning claimPending without charging.`)
         } else {
           console.log(`[x402] CID ${cid} already has a valid pin claim (${alreadyPinned.claimTxid}); returning alreadyPinned without charging.`)
         }
@@ -1023,6 +1119,64 @@ class IpfsUseCases {
         timings.fund = this.nowFn() - phaseStart
         phaseStart = this.nowFn()
         phase = 'claim'
+
+        // Async paid-pin-claim flow (Option B: fund sync, claim async). The
+        // BCH funding tx is already broadcast: mark the payment consumed and
+        // the claim pending in the ledger, enqueue the background claim, and
+        // return immediately so the x402 middleware can settle + flush 202.
+        // Flag off keeps the sync path below unchanged.
+        if (this._isAsyncClaimEnabled()) {
+          const claimRunner = this._getClaimRunner()
+          const reference = reservation.reference || paymentReference
+
+          await this.settlementLedger.markClaimPending({
+            reference,
+            payment: x402Payment,
+            facilitator: facilitatorUsed,
+            paymentTxid,
+            cid,
+            filename
+          })
+
+          timings.claim = 0
+          timings.settle = 0
+          phase = 'done'
+
+          // Nothing may throw between markClaimPending and the return: the
+          // payment is consumed and USDC settles on the 202.
+          try {
+            claimRunner.enqueue({ cid, filename, reference, paymentTxid })
+          } catch (err) {
+            console.error(`[x402] async claim enqueue failed cid=${cid}:`, err.message || err)
+          }
+
+          this._logPinClaimTiming({
+            cid,
+            paymentTxid,
+            ok: true,
+            failedPhase: null,
+            timings,
+            totalMs: this.nowFn() - timingStart
+          })
+
+          return {
+            success: true,
+            claimPending: true,
+            cid,
+            paymentTxid,
+            x402: {
+              payer: x402Payment.from,
+              scheme: x402Payment.scheme,
+              network: x402Payment.network,
+              nonce: x402Payment.nonce,
+              reference: paymentReference,
+              facilitator: facilitatorUsed,
+              amountAtomic: paymentCheck.paidAtomic,
+              amountUsdc: paymentCheck.paidUsdc,
+              requiredUsdc: paymentCheck.requiredUsdc
+            }
+          }
+        }
 
         // Proceed through master's existing createPinClaimBCH path, retrying the
         // claim (not the broadcast) while the freshly broadcast BCH tx
