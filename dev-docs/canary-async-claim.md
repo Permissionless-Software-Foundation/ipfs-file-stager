@@ -1,16 +1,17 @@
 # Canary runbook: x402 async paid-pin-claim (`X402_ASYNC_CLAIM`)
 
+**Status (2026-12-23):** Canary **PASSED** on the cb01 sepolia test instance (all 9 criteria). The default is now **on**; rollback remains `X402_ASYNC_CLAIM=false`.
+
 This runbook covers the production canary for **Option B: fund sync, claim
 async** on the x402 paid pin-claim flow (`POST /ipfs/generatePinClaim`).
 
-The async path is opt-in behind `X402_ASYNC_CLAIM` (server default **off**).
-This runbook is the gate for flipping the default on: run it on a test
-deployment first, record the results, and only then change the default in a
-follow-up PR.
+The async path is controlled by `X402_ASYNC_CLAIM` (server default **on**;
+set `false` to restore the sync path). This runbook was the gate for flipping
+the default on: run it on a test deployment, record the results, and only then
+change the default in a follow-up PR.
 
 Out of scope here:
 
-- Flipping `X402_ASYNC_CLAIM` default to `true` (separate, after this passes).
 - Lowering the nginx proxy timeout (stays 600 s until the 202 path is proven
   stable).
 - Multi-instance coordination (the claim runner's `inFlight` map and the
@@ -320,8 +321,8 @@ Only on a disposable test deployment (it deliberately fails a funded claim):
 
 The flag is the only switch. If anything fails:
 
-1. Restart the stager with `X402_ASYNC_CLAIM=false` (or unset it — the default
-   is off).
+1. Restart the stager with `X402_ASYNC_CLAIM=false` (the default is now on, so
+   the env var must be set explicitly).
 2. Confirm startup log shows `[async claim: off]`.
 3. Re-run `npm run canary:x402` to confirm the sync 200 path (with `claimTxid`)
    works again.

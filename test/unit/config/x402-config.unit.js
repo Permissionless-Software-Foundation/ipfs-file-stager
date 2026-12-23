@@ -177,11 +177,11 @@ describe('#config/env/common x402 env parsing', () => {
     assert.equal(bad.x402.pendingClaimDedupeTtlMs, 2 * 60 * 60 * 1000)
   })
 
-  it('reads X402_ASYNC_CLAIM (default false) and X402_ASYNC_CLAIM_START_DELAY_MS', async () => {
+  it('reads X402_ASYNC_CLAIM (default true) and X402_ASYNC_CLAIM_START_DELAY_MS', async () => {
     delete process.env.X402_ASYNC_CLAIM
     delete process.env.X402_ASYNC_CLAIM_START_DELAY_MS
     const defaults = await load('async-default')
-    assert.isFalse(defaults.x402.asyncClaimEnabled)
+    assert.isTrue(defaults.x402.asyncClaimEnabled)
     assert.equal(defaults.x402.asyncClaimStartDelayMs, 1500)
 
     process.env.X402_ASYNC_CLAIM = 'true'
@@ -189,6 +189,10 @@ describe('#config/env/common x402 env parsing', () => {
     const custom = await load('async-custom')
     assert.isTrue(custom.x402.asyncClaimEnabled)
     assert.equal(custom.x402.asyncClaimStartDelayMs, 250)
+
+    process.env.X402_ASYNC_CLAIM = 'false'
+    const falseEnv = await load('async-false')
+    assert.isFalse(falseEnv.x402.asyncClaimEnabled)
 
     process.env.X402_ASYNC_CLAIM = 'off'
     process.env.X402_ASYNC_CLAIM_START_DELAY_MS = '0'

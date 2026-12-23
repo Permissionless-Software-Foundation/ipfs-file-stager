@@ -100,7 +100,7 @@ Environment variables (documented in `example-run-dev.sh`):
   `CANARY_FILENAME` are set. ⚠ It spends real USDC + sats; use Base Sepolia
   (`X402_NETWORK=eip155:84532`) against a test deployment.
 
-- Async paid-pin-claim (`X402_ASYNC_CLAIM=true`, default off): the paid
+- Async paid-pin-claim (`X402_ASYNC_CLAIM`, default on; set `false` to disable): the paid
   request returns **202** with `claimPending: true` and `paymentTxid` after the
   BCH funding tx is broadcast, and the pin claim runs in the background. Poll
   `GET /ipfs/claim-status/:cid` for `pending` / `settled` / `failed`. See

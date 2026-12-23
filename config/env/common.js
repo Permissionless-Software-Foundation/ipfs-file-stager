@@ -222,9 +222,9 @@ const x402Defaults = {
     2 * 60 * 60 * 1000
   ),
 
-  // Async paid-pin-claim flow (Option B: fund sync, claim async). Default OFF:
-  // flag-off keeps the existing sync generatePinClaim path unchanged.
-  asyncClaimEnabled: normalizeBoolean(process.env.X402_ASYNC_CLAIM, false),
+  // Async paid-pin-claim flow (Option B: fund sync, claim async). Default ON:
+  // X402_ASYNC_CLAIM=false keeps the existing sync generatePinClaim path unchanged.
+  asyncClaimEnabled: normalizeBoolean(process.env.X402_ASYNC_CLAIM, true),
   // Optional delay (ms) before the background claim starts, giving the x402
   // middleware's processSettlement() time to finish. 0 disables the delay.
   asyncClaimStartDelayMs: parseNonNegativeNumber(
