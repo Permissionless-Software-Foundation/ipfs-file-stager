@@ -224,6 +224,35 @@ describe('#settlement-ledger', () => {
     })
   })
 
+  describe('#findByCid', () => {
+    it('returns only the records for the requested CID', async () => {
+      await uut.reservePayment({ payment: makePayment({ nonce: 'n1' }), cid: 'cid-a' })
+      await uut.reservePayment({ payment: makePayment({ nonce: 'n2' }), cid: 'cid-b' })
+      await uut.markSettled({
+        reference: 'n1',
+        cid: 'cid-a',
+        claimTxid: 'claim-a',
+        paymentTxid: 'pay-a'
+      })
+
+      const all = await uut.findByCid('cid-a')
+      assert.lengthOf(all, 1)
+      assert.equal(all[0].reference, 'n1')
+      assert.equal(all[0].claimTxid, 'claim-a')
+
+      const settled = await uut.findByCid('cid-a', { status: 'settled' })
+      assert.lengthOf(settled, 1)
+
+      const none = await uut.findByCid('cid-a', { status: 'failed' })
+      assert.lengthOf(none, 0)
+    })
+
+    it('returns an empty list for a missing/invalid cid', async () => {
+      assert.deepEqual(await uut.findByCid(''), [])
+      assert.deepEqual(await uut.findByCid(null), [])
+    })
+  })
+
   describe('#markFailed', () => {
     it('marks the attempt failed without consuming the payment so it can be retried', async () => {
       const payment = makePayment()

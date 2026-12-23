@@ -901,6 +901,139 @@ describe('#ipfs-use-case', () => {
       sandbox.stub(uut, '_getPinRecord').rejects(new Error('boom'))
       assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
     })
+
+    describe('pending-claim dedupe (broadcast-but-not-confirmed window)', () => {
+      const LEDGER_REF = 'pending-claim-ref-1'
+      const LEDGER_PAYMENT_TXID = 'cd'.repeat(32)
+      const Model = adapters.localdb.X402Settlement
+
+      async function seedSettledClaim (overrides = {}) {
+        const data = {
+          reference: LEDGER_REF,
+          status: 'settled',
+          consumed: true,
+          cid: CID,
+          claimTxid: CLAIM_TXID,
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          settledAt: new Date(),
+          ...overrides
+        }
+        await Model.create(data)
+        return Model.records.get(data.reference)
+      }
+
+      it('should report claimPending when pin-status is 404 and the ledger has a recent settled claim', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await seedSettledClaim()
+
+        const result = await uut.checkAlreadyPinned({ cid: CID })
+
+        assert.deepEqual(result, {
+          alreadyPinned: false,
+          claimPending: true,
+          cid: CID,
+          claimTxid: CLAIM_TXID,
+          paymentTxid: LEDGER_PAYMENT_TXID
+        })
+      })
+
+      it('should report claimPending while pin-status still reports a pending (unvalidated) claim', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves({
+          ...pinnedRecord,
+          dataPinned: false,
+          validClaim: null
+        })
+        await seedSettledClaim()
+
+        const result = await uut.checkAlreadyPinned({ cid: CID })
+
+        assert.isFalse(result.alreadyPinned)
+        assert.isTrue(result.claimPending)
+        assert.equal(result.claimTxid, CLAIM_TXID)
+      })
+
+      it('should keep returning the confirmed alreadyPinned result when both paths match', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(pinnedRecord)
+        await seedSettledClaim()
+
+        const result = await uut.checkAlreadyPinned({ cid: CID })
+
+        assert.deepEqual(result, {
+          alreadyPinned: true,
+          cid: CID,
+          claimTxid: CLAIM_TXID,
+          proofOfBurnTxid: PAYMENT_TXID,
+          dataPinned: true
+        })
+      })
+
+      it('should return null when there is no pin record and no ledger record', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should ignore a ledger claim older than the dedupe TTL', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await seedSettledClaim({
+          settledAt: new Date(Date.now() - 3 * 60 * 60 * 1000),
+          consumedAt: new Date(Date.now() - 3 * 60 * 60 * 1000),
+          createdAt: new Date(Date.now() - 3 * 60 * 60 * 1000)
+        })
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should honor config.x402.pendingClaimDedupeTtlMs over the default window', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await seedSettledClaim({ settledAt: new Date(Date.now() - 5000) })
+        const origX402 = { ...uut.config.x402 }
+        try {
+          uut.config.x402 = { ...origX402, pendingClaimDedupeTtlMs: 1000 }
+          assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+
+          uut.config.x402 = { ...origX402, pendingClaimDedupeTtlMs: 60000 }
+          const result = await uut.checkAlreadyPinned({ cid: CID })
+          assert.isTrue(result.claimPending)
+        } finally {
+          uut.config.x402 = origX402
+        }
+      })
+
+      it('should ignore a settled ledger record without a claimTxid', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await seedSettledClaim({ claimTxid: null })
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should ignore a ledger record that is not settled even if it has a claimTxid', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await seedSettledClaim({ status: 'failed' })
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should ignore a ledger record for a different CID', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        sandbox.stub(uut.settlementLedger, 'findByCid').resolves([
+          {
+            status: 'settled',
+            cid: 'bafyother',
+            claimTxid: CLAIM_TXID,
+            settledAt: new Date()
+          }
+        ])
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should fail open (null) when the ledger lookup throws', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        sandbox.stub(uut.settlementLedger, 'findByCid').rejects(new Error('ledger down'))
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+    })
   })
 
   describe('#generatePinClaim (x402 -> BCH pin claim wiring)', () => {
@@ -1030,6 +1163,33 @@ describe('#ipfs-use-case', () => {
       assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
       assert.equal(result.claimTxid, 'fresh-claim-txid')
       assert.isTrue(sendStub.calledOnce)
+    })
+
+    it('should return a pending claim (no charge, no broadcast) when the ledger has a recent settled claim', async () => {
+      const claimTxid = 'ef'.repeat(32)
+      const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+      const claimStub = sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'x' })
+      uut._getPinRecord.resolves(null)
+      await uut.settlementLedger.markSettled({
+        reference: 'ledger-pending-ref',
+        cid: CID,
+        paymentTxid: BCH_FUNDING_TXID,
+        claimTxid
+      })
+
+      const result = await uut.generatePinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        x402Payment: makePayment(REQUIRED_1MB_ATOMIC)
+      })
+
+      assert.isFalse(result.alreadyPinned)
+      assert.isTrue(result.claimPending)
+      assert.equal(result.claimTxid, claimTxid)
+      assert.isFalse(sendStub.called, 'must not broadcast BCH while a claim is pending')
+      assert.isFalse(claimStub.called, 'must not create a second pin claim')
+      const records = await uut.settlementLedger.listRecords()
+      assert.lengthOf(records, 1, 'must not write a second settlement ledger record')
     })
 
     it('should validate payment, fund the BCH claim, and proceed through createPinClaimBCH', async () => {
