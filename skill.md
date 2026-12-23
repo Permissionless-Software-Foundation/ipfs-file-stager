@@ -1,5 +1,7 @@
 # Skill: Pin a file to PSFFPP via x402 (USDC on Base)
 
+**Price in one line:** from **one cent per file**; **two cents per MB** above half a megabyte.
+
 **TL;DR:** `POST /ipfs/upload` (multipart `file`) → `{cid}` → `POST /ipfs/generatePinClaim`
 `{cid, filename}` → 402 (pay terms in `PAYMENT-REQUIRED` header) → retry with
 `PAYMENT-SIGNATURE` → **202 `claimPending: true`** → poll `GET /ipfs/claim-status/<cid>`
@@ -73,6 +75,12 @@ amount = usdc rounded UP to 6 decimals (USDC atomic units)
 | 1,200,000 | 6,840 | **0.024** |
 | 5,000,000 | 28,500 | **0.10** |
 | 10,000,000 | 57,000 | **0.20** |
+
+**What you pay vs what the pin costs (disclosed, not discovered):** the PS010 pin
+costs us **~$0.0104/MB** at current rates; we charge **$0.02/MB** — roughly **half of
+what you pay is the pin, the other half is the call and the operations around it**
+(~1.9× per MB). Exact integer math: `amountAtomic = max(10000, ceil(bytes / 50))`
+for $0.02/MB (USDC atomic units).
 
 There is **no pricing cliff** — the charge is continuous in bytes. BCH/USD moves only
 matter if the PS010 cost cover rises above the $0.02/MB meter (at spot ≈ $182.6 it
