@@ -26,6 +26,7 @@ describe('#use-cases', () => {
 
   beforeEach(() => {
     sandbox = sinon.createSandbox()
+    adapters.localdb.X402Settlement._reset()
 
     uut = new UseCases({ adapters })
   })
@@ -48,6 +49,20 @@ describe('#use-cases', () => {
         )
       }
     })
+
+    it('wires the x402 claim runner into the ipfs use cases', () => {
+      assert.isObject(uut.x402ClaimRunner)
+      assert.strictEqual(uut.ipfs.claimRunner, uut.x402ClaimRunner)
+      assert.strictEqual(uut.x402ClaimRunner.ipfs, uut.ipfs)
+      assert.strictEqual(uut.x402ClaimRunner.settlementLedger, uut.settlementLedger)
+    })
+
+    it('uses an injected claim runner when supplied', () => {
+      const injected = { recoverPending: async () => ({}) }
+      const custom = new UseCases({ adapters, claimRunner: injected })
+      assert.strictEqual(custom.x402ClaimRunner, injected)
+      assert.strictEqual(custom.ipfs.claimRunner, injected)
+    })
   })
 
   describe('#start', () => {
@@ -57,9 +72,26 @@ describe('#use-cases', () => {
       assert.equal(result, true)
     })
 
-    // it('should catch and throw errors', async () => {
-    //   // Force an error
-    //   sandbox.stub()
-    // })
+    it('runs boot recovery for pending x402 claims on start', async () => {
+      sandbox.stub(uut.x402ClaimRunner, 'recoverPending').resolves({
+        scanned: 0,
+        resumed: 0,
+        failed: 0,
+        adopted: 0,
+        skipped: 0
+      })
+
+      await uut.start()
+
+      assert.isTrue(uut.x402ClaimRunner.recoverPending.calledOnce)
+    })
+
+    it('does not fail startup when boot recovery throws', async () => {
+      sandbox.stub(uut.x402ClaimRunner, 'recoverPending').rejects(new Error('recovery boom'))
+
+      const result = await uut.start()
+
+      assert.equal(result, true)
+    })
   })
 })
