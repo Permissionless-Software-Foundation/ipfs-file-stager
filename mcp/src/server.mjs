@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* eslint-disable camelcase -- MCP tool parameter names are snake_case in the public schema */
 /**
  * psffpp-x402-mcp — MCP server for pinning files to PSFFPP through an x402
  * (USDC on Base) file-hosting endpoint.
@@ -42,7 +43,7 @@ async function payer () {
   if (_payer) return _payer
   let key = process.env.X402_PRIVATE_KEY
   if (!key) {
-    const file = process.env.X402_KEY_FILE || `${process.env.HOME}/.pi/agent/.x402_evm_key`
+    const file = process.env.X402_KEY_FILE || `${process.env.HOME}/.config/psffpp-x402/key`
     key = (await readFile(file, 'utf8')).trim()
   }
   if (!key) throw new Error('no EVM key: set X402_KEY_FILE or X402_PRIVATE_KEY')
@@ -128,7 +129,7 @@ async function waitForClaim (cid) {
   for (let i = 0; i < POLL_TRIES; i++) {
     const state = await claimStatus(cid)
     if (state.status && state.status !== 'not_found' && state.status !== 'pending') return state
-    await new Promise(r => setTimeout(r, POLL_MS))
+    await new Promise(resolve => setTimeout(resolve, POLL_MS))
   }
   return await claimStatus(cid)
 }
@@ -142,10 +143,10 @@ const PUBLIC_NOTE =
 
 server.tool(
   'pin_file',
-  `Pin a file to PSFFPP via an x402 (USDC on Base) endpoint, and return the on-chain receipt. ` +
-  `Flow: upload -> 402 quote -> pay -> 202 claimPending -> poll claim-status. ` +
-  `The receipt is a BCH claim transaction whose OP_RETURN carries the payment txid and the CID, ` +
-  `verifiable on any BCH explorer without contacting the operator. ` +
+  'Pin a file to PSFFPP via an x402 (USDC on Base) endpoint, and return the on-chain receipt. ' +
+  'Flow: upload -> 402 quote -> pay -> 202 claimPending -> poll claim-status. ' +
+  'The receipt is a BCH claim transaction whose OP_RETURN carries the payment txid and the CID, ' +
+  'verifiable on any BCH explorer without contacting the operator. ' +
   PUBLIC_NOTE,
   {
     path: z.string().optional().describe('Absolute path of a local file to pin.'),

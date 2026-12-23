@@ -38,7 +38,7 @@ cent and up at today's prices — quote is authoritative).
 
 | variable | meaning |
 |---|---|
-| `X402_KEY_FILE` | path to a 0600 file holding the EVM private key (default `~/.pi/agent/.x402_evm_key`) |
+| `X402_KEY_FILE` | path to a 0600 file holding the EVM private key (default `~/.config/psffpp-x402/key`) |
 | `X402_PRIVATE_KEY` | alternative to the file; prefer the file so the key never lands in a process list |
 | `X402_MAX_ATOMIC` | hard cap per call in USDC atomic units (default `20000` = $0.02). `pin_file` refuses to pay above it |
 | `PSFFPP_X402_BASE_URL` | endpoint base, default `https://file-hosting.cashstack.nl` |
