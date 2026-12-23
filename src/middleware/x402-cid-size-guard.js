@@ -37,7 +37,8 @@ function sizeLookupFailureBody (cid) {
   return {
     success: false,
     status: 409,
-    message: `Could not determine the size of CID ${cid}; no payment taken — retry shortly.`
+    code: 'CID_NOT_STAGED',
+    message: `CID ${cid} is not staged (size unknown) — POST /ipfs/upload first, then request a quote. No payment taken.`
   }
 }
 

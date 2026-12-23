@@ -21,9 +21,9 @@
   `createQuoteStore()` and/or call `clear()`.
 */
 
-// 12 minutes: comfortably above the maxTimeoutSeconds (120s) of a 402 quote
-// plus client/facilitator latency, so a legitimate payment is never rejected
-// for a price tick, while a stale quote can not be reused indefinitely.
+// 12 minutes: above the maxTimeoutSeconds (600s) of a 402 quote plus
+// client/facilitator latency, so a legitimate payment is never rejected for a
+// price tick, while a stale quote can not be reused indefinitely.
 export const DEFAULT_QUOTE_TTL_MS = 12 * 60 * 1000
 export const DEFAULT_QUOTE_MAX_ENTRIES = 500
 

@@ -205,7 +205,7 @@ describe('#x402 response headers (raw HTTP)', () => {
           amount: '10000',
           asset: USDC_BASE,
           payTo: GOOD,
-          maxTimeoutSeconds: 120,
+          maxTimeoutSeconds: 600,
           extra: { name: 'USD Coin', version: '2' }
         },
         payload: {
@@ -266,8 +266,9 @@ describe('#x402 response headers (raw HTTP)', () => {
       const body = JSON.parse(res.body)
       assert.isFalse(body.success)
       assert.equal(body.status, 409)
+      assert.equal(body.code, 'CID_NOT_STAGED')
       assert.include(body.message, CID)
-      assert.include(body.message, 'no payment taken')
+      assert.include(body.message, 'No payment taken.')
       assert.equal(facilitator.calls.verify, 0, 'must not verify a payment')
       assert.equal(facilitator.calls.settle, 0, 'must not settle a payment')
     } finally {
