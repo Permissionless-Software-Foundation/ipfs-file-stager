@@ -63,6 +63,12 @@ reason — a tool that can silently spend is a different risk class.
 }
 ```
 
+## Tool parameters
+
+Tool schema parameters are **snake_case by MCP convention** (`content_base64`, `max_atomic`) —
+the names are part of the public schema, so keep them as they are. The `eslint-disable camelcase`
+at the top of `src/server.mjs` exists for that reason and must not be "fixed" by a lint pass.
+
 ## What `pin_file` returns
 
 ```json
