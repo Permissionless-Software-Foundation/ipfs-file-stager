@@ -684,6 +684,14 @@ describe('#ipfs-use-case', () => {
   })
 
   describe('#createPinClaim', () => {
+    // Default for these tests: the UTXO prefetch is unavailable (no network in
+    // unit tests), so the claim falls back to the psffpp builder's own
+    // initialize()/getUtxos() path. The prefetch path is covered in
+    // '#createPinClaim (prefetched claim-builder UTXOs)' below.
+    beforeEach(() => {
+      sandbox.stub(uut, '_fetchFundingUtxos').rejects(new Error('UTXO fetch failed: no network in tests'))
+    })
+
     it('should build a pin claim for a verified payment', async () => {
       sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([PAYMENT_TX])
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
@@ -797,6 +805,256 @@ describe('#ipfs-use-case', () => {
       } catch (err) {
         assert.include(err.message, 'filename required to create a pin claim.')
       }
+    })
+  })
+
+  describe('#createPinClaim (prefetched claim-builder UTXOs)', () => {
+    // The mock wallet's walletInfo.address — the WALLET's own address.
+    const WALLET_ADDRESS = OTHER_ADDRESS
+    const CLAIM_UTXOS = [
+      { tx_hash: 'cd'.repeat(32), tx_pos: 0, value: 50000, height: 800000 },
+      { tx_hash: 'ef'.repeat(32), tx_pos: 1, value: 9000, height: 800001 }
+    ]
+
+    // Stand-in for the psffpp claim builder: mirrors the real library, which
+    // calls wallet.initialize() and then wallet.getUtxos().bchUtxos.
+    function makeClaimBuilder (onRun) {
+      return class {
+        constructor ({ wallet }) {
+          this.wallet = wallet
+        }
+
+        async createPinClaimBCH (inObj) {
+          await this.wallet.initialize()
+          const utxos = await this.wallet.getUtxos()
+          return onRun({ wallet: this.wallet, inObj, utxos })
+        }
+      }
+    }
+
+    function deferred () {
+      let release
+      const promise = new Promise(resolve => { release = resolve })
+      return { promise, resolve: release }
+    }
+
+    beforeEach(() => {
+      sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([PAYMENT_TX])
+      sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+    })
+
+    it('should prefetch UTXOs once and make the claim builder use them', async () => {
+      const wallet = uut.adapters.wallet.bchWallet
+      // Real wallet methods must never be reached while the prefetched snapshot
+      // is in play: the builder must see the no-op initialize() and the
+      // getUtxos() override instead.
+      const initializeStub = sandbox.stub(wallet, 'initialize')
+        .rejects(new Error('real wallet.initialize must not be called'))
+      const getUtxosStub = sandbox.stub(wallet, 'getUtxos')
+        .rejects(new Error('real wallet.getUtxos must not be called'))
+      const fetchStub = sandbox.stub(uut, '_fetchFundingUtxos')
+        .resolves(CLAIM_UTXOS.map(u => ({ ...u })))
+
+      let observed
+      uut.PSFFPP = makeClaimBuilder(({ wallet: w, inObj, utxos }) => {
+        observed = {
+          utxos,
+          store: w.utxos.utxoStore.bchUtxos,
+          paymentTxid: inObj.paymentTxid
+        }
+        return { paymentTxid: inObj.paymentTxid, claimTxid: 'prefetched-claim-txid' }
+      })
+
+      const result = await uut.createPinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        paymentTxid: PAYMENT_TXID
+      })
+
+      assert.isTrue(result.success)
+      assert.equal(result.claimTxid, 'prefetched-claim-txid')
+      assert.equal(fetchStub.callCount, 1, 'UTXOs must be prefetched exactly once')
+      assert.equal(fetchStub.firstCall.args[0], WALLET_ADDRESS)
+      assert.notEqual(fetchStub.firstCall.args[0], PAYOUT_ADDRESS)
+      assert.isFalse(initializeStub.called, 'wallet.initialize must not be called for real')
+      assert.isFalse(getUtxosStub.called, 'wallet.getUtxos must not be called for real')
+      assert.deepEqual(observed.utxos, { bchUtxos: CLAIM_UTXOS })
+      assert.deepEqual(observed.store, CLAIM_UTXOS)
+      assert.equal(observed.paymentTxid, PAYMENT_TXID)
+
+      // The real wallet methods are restored after the claim.
+      assert.strictEqual(wallet.initialize, initializeStub)
+      assert.strictEqual(wallet.getUtxos, getUtxosStub)
+    })
+
+    it('should restore wallet.initialize/getUtxos when the claim builder throws', async () => {
+      const wallet = uut.adapters.wallet.bchWallet
+      const initializeStub = sandbox.stub(wallet, 'initialize')
+        .rejects(new Error('real wallet.initialize must not be called'))
+      const getUtxosStub = sandbox.stub(wallet, 'getUtxos')
+        .rejects(new Error('real wallet.getUtxos must not be called'))
+      sandbox.stub(uut, '_fetchFundingUtxos').resolves(CLAIM_UTXOS.map(u => ({ ...u })))
+      uut.PSFFPP = makeClaimBuilder(() => {
+        throw new Error('claim builder exploded')
+      })
+
+      try {
+        await uut.createPinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          paymentTxid: PAYMENT_TXID
+        })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'claim builder exploded')
+      }
+
+      assert.strictEqual(wallet.initialize, initializeStub)
+      assert.strictEqual(wallet.getUtxos, getUtxosStub)
+      assert.isFalse(initializeStub.called)
+      assert.isFalse(getUtxosStub.called)
+    })
+
+    it('should fall back to the builder wallet calls when the UTXO prefetch throws', async () => {
+      const wallet = uut.adapters.wallet.bchWallet
+      const initializeStub = sandbox.stub(wallet, 'initialize').resolves()
+      const builderUtxos = [
+        { tx_hash: '11'.repeat(32), tx_pos: 0, value: 7000, height: 800000 }
+      ]
+      const getUtxosStub = sandbox.stub(wallet, 'getUtxos').resolves({ bchUtxos: builderUtxos })
+      sandbox.stub(uut, '_fetchFundingUtxos')
+        .rejects(new Error('UTXO fetch failed: all sources down'))
+
+      let observed
+      uut.PSFFPP = makeClaimBuilder(({ inObj, utxos }) => {
+        observed = utxos
+        return { paymentTxid: inObj.paymentTxid, claimTxid: 'fallback-claim-txid' }
+      })
+
+      const result = await uut.createPinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        paymentTxid: PAYMENT_TXID
+      })
+
+      assert.isTrue(result.success)
+      assert.equal(result.claimTxid, 'fallback-claim-txid')
+      assert.isTrue(initializeStub.calledOnce, 'builder must initialize the wallet itself')
+      assert.isTrue(getUtxosStub.calledOnce, 'builder must fetch UTXOs itself')
+      assert.deepEqual(observed, { bchUtxos: builderUtxos })
+      assert.strictEqual(wallet.initialize, initializeStub)
+      assert.strictEqual(wallet.getUtxos, getUtxosStub)
+    })
+
+    it('should fall back to the builder wallet calls when the UTXO prefetch is empty', async () => {
+      const wallet = uut.adapters.wallet.bchWallet
+      const initializeStub = sandbox.stub(wallet, 'initialize').resolves()
+      const builderUtxos = [
+        { tx_hash: '22'.repeat(32), tx_pos: 0, value: 8000, height: 800000 }
+      ]
+      const getUtxosStub = sandbox.stub(wallet, 'getUtxos').resolves({ bchUtxos: builderUtxos })
+      sandbox.stub(uut, '_fetchFundingUtxos').resolves([])
+
+      let observed
+      uut.PSFFPP = makeClaimBuilder(({ inObj, utxos }) => {
+        observed = utxos
+        return { paymentTxid: inObj.paymentTxid, claimTxid: 'empty-prefetch-claim-txid' }
+      })
+
+      const result = await uut.createPinClaim({
+        cid: CID,
+        filename: 'test.txt',
+        paymentTxid: PAYMENT_TXID
+      })
+
+      assert.equal(result.claimTxid, 'empty-prefetch-claim-txid')
+      assert.isTrue(initializeStub.calledOnce)
+      assert.isTrue(getUtxosStub.calledOnce)
+      assert.deepEqual(observed, { bchUtxos: builderUtxos })
+    })
+
+    it('should serialize concurrent claims for the same wallet (no override cross-talk)', async () => {
+      const wallet = uut.adapters.wallet.bchWallet
+      const initializeStub = sandbox.stub(wallet, 'initialize')
+        .rejects(new Error('real wallet.initialize must not be called'))
+      const getUtxosStub = sandbox.stub(wallet, 'getUtxos')
+        .rejects(new Error('real wallet.getUtxos must not be called'))
+
+      const utxoA = [{ tx_hash: 'a1'.repeat(32), tx_pos: 0, value: 10000, height: 800000 }]
+      const utxoB = [{ tx_hash: 'b2'.repeat(32), tx_pos: 0, value: 20000, height: 800001 }]
+      const fetchStub = sandbox.stub(uut, '_fetchFundingUtxos')
+      fetchStub.onCall(0).resolves(utxoA)
+      fetchStub.onCall(1).resolves(utxoB)
+
+      const claim1Entered = deferred()
+      const releaseClaim1 = deferred()
+      const events = []
+      const observedBySeq = {}
+      let claimSeq = 0
+
+      uut.PSFFPP = class {
+        constructor ({ wallet }) {
+          this.wallet = wallet
+        }
+
+        async createPinClaimBCH (inObj) {
+          const seq = ++claimSeq
+          events.push(`enter:${seq}`)
+          const utxos = await this.wallet.getUtxos()
+          if (seq === 1) {
+            claim1Entered.resolve()
+            await releaseClaim1.promise
+            // Claim 2 is already waiting: claim 1's override must still return
+            // its OWN snapshot, not claim 2's.
+            observedBySeq[seq] = Object.assign({}, utxos, {
+              after: await this.wallet.getUtxos()
+            })
+          } else {
+            observedBySeq[seq] = utxos
+          }
+          events.push(`exit:${seq}`)
+          return { paymentTxid: inObj.paymentTxid, claimTxid: `claim-${seq}` }
+        }
+      }
+
+      const claim1Promise = uut.createPinClaim({
+        cid: CID,
+        filename: 'a.txt',
+        paymentTxid: PAYMENT_TXID
+      })
+      await claim1Entered.promise
+
+      // A second claim for the same wallet arrives while the first claim's
+      // overrides are active.
+      const claim2Promise = uut.createPinClaim({
+        cid: CID,
+        filename: 'b.txt',
+        paymentTxid: PAYMENT_TXID
+      })
+
+      // Give claim 2 a chance to (incorrectly) start its prefetch or enter the
+      // builder while claim 1 still holds the wallet overrides.
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.equal(fetchStub.callCount, 1, 'second claim must wait on the per-wallet lock')
+      assert.deepEqual(events, ['enter:1'], 'second claim must not enter the builder yet')
+
+      releaseClaim1.resolve()
+      const [result1, result2] = await Promise.all([claim1Promise, claim2Promise])
+
+      assert.equal(result1.claimTxid, 'claim-1')
+      assert.equal(result2.claimTxid, 'claim-2')
+      assert.deepEqual(events, ['enter:1', 'exit:1', 'enter:2', 'exit:2'])
+      assert.equal(fetchStub.callCount, 2)
+      assert.deepEqual(observedBySeq[1].bchUtxos, utxoA)
+      assert.deepEqual(observedBySeq[1].after.bchUtxos, utxoA, 'claim 2 must not clobber claim 1\'s snapshot')
+      assert.deepEqual(observedBySeq[2].bchUtxos, utxoB)
+      assert.isFalse(initializeStub.called)
+      assert.isFalse(getUtxosStub.called)
+      assert.strictEqual(wallet.initialize, initializeStub)
+      assert.strictEqual(wallet.getUtxos, getUtxosStub)
     })
   })
 
