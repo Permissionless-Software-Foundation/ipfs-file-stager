@@ -43,3 +43,16 @@ Dependency note: this path requires a `psffpp` release that provides
 `createPinClaimBCH()` and `requiredSatsBCH`. Until such a release is published,
 the quote and claim endpoints fail closed with an explicit
 'update the psffpp dependency' error.
+
+## x402 async paid-pin-claim canary
+
+The x402 paid pin-claim flow (`POST /ipfs/generatePinClaim`) has an opt-in
+async mode (`X402_ASYNC_CLAIM=true`, default off) that funds the BCH payment
+synchronously, returns **202** with `claimPending: true`, and broadcasts the
+pin claim in the background. `GET /ipfs/claim-status/:cid` reports
+`pending` / `settled` / `failed`.
+
+The production canary runbook (steps, ledger checks, boot-recovery test,
+rollback, pass/fail criteria) lives at
+[canary-async-claim.md](./canary-async-claim.md). The `X402_ASYNC_CLAIM`
+default is only flipped after that canary passes on a test deployment.

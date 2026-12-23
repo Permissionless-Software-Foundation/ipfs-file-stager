@@ -401,6 +401,28 @@ class IpfsRESTControllerLib {
    * verifies the payment, the amount is validated against the size-based quote
    * and the stager funds the BCH pin claim itself.
    *
+   * Two response modes, selected by the server-side `X402_ASYNC_CLAIM` flag:
+   *
+   * - **Sync (default, `X402_ASYNC_CLAIM` off / `false`)**: the BCH funding tx
+   *   is broadcast, the pin claim is broadcast and confirmed in the same
+   *   request, and the response is **200** with `claimTxid`.
+   * - **Async (`X402_ASYNC_CLAIM=true`)**: the BCH funding tx is broadcast and
+   *   the payment is durably recorded as `claim_pending` in the settlement
+   *   ledger, then the response is **202 Accepted** with `claimPending: true`
+   *   and `paymentTxid` (no `claimTxid` yet). The pin claim is broadcast in the
+   *   background; poll `GET /ipfs/claim-status/:cid` for progress. Re-POSTing
+   *   the same `cid` while the claim is pending or already pinned returns 200
+   *   with `claimPending: true` / `alreadyPinned: true` and is **not** charged
+   *   again.
+   *
+   * Settlement semantics: the x402 middleware settles the USDC payment for any
+   * 2xx response and does **not** settle for any status >= 400. In async mode
+   * the 202 is only produced after the BCH funding tx exists and
+   * `claim_pending` has been persisted, so USDC settles only after the funding
+   * tx is broadcast. The `PAYMENT-RESPONSE` settlement header is present on
+   * the 200 and 202 paid responses. Any error before the 202 returns 4xx/422
+   * and no USDC settles.
+   *
    * @apiParam {String} cid CID of the uploaded file.
    * @apiParam {String} filename Original filename, with extension.
    * @apiParam {Number} [sizeInMb] Size of the file, in megabytes (hint only).
@@ -413,8 +435,54 @@ class IpfsRESTControllerLib {
    *
    * @apiSuccess {Boolean} success Always true on success.
    * @apiSuccess {String} paymentTxid TXID of the BCH payment that funds the claim.
-   * @apiSuccess {String} claimTxid TXID of the Pin Claim transaction.
-   * @apiSuccess {Object} x402 Details of the x402 payment that was accepted.
+   * @apiSuccess {String} [claimTxid] TXID of the Pin Claim transaction. Present on the sync 200 path; absent on the async 202 (see `GET /ipfs/claim-status/:cid`).
+   * @apiSuccess {Boolean} [claimPending] True on the async 202 path and on the 200 dedupe echo while a claim is pending.
+   * @apiSuccess {String} [cid] CID echoed back on the async 202 path and on the dedupe echo.
+   * @apiSuccess {Boolean} [alreadyPinned] True on the 200 dedupe echo when the CID already has a valid pin claim.
+   * @apiSuccess {String} [claimFailed] True on the 200 dedupe echo when a prior funded claim failed in the claim phase (paymentTxid is still stored; no second charge).
+   * @apiSuccess {Object} [x402] Details of the x402 payment that was accepted (payer, scheme, network, nonce, reference, facilitator, amounts).
+   *
+   * @apiSuccessExample {json} Sync Success-Response (X402_ASYNC_CLAIM off):
+   *     HTTP/1.1 200 OK
+   *     PAYMENT-RESPONSE: <base64 settlement receipt>
+   *     {
+   *       "success": true,
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *       "claimTxid": "6f3c9d2e4a1b8c7d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5",
+   *       "x402": {
+   *         "payer": "0x0000000000000000000000000000000000000001",
+   *         "scheme": "exact",
+   *         "network": "eip155:8453",
+   *         "reference": "0x...",
+   *         "facilitator": "coinbase",
+   *         "amountAtomic": "2000",
+   *         "amountUsdc": 0.002,
+   *         "requiredUsdc": 0.002
+   *       }
+   *     }
+   *
+   * @apiSuccessExample {json} Async Pending-Response (X402_ASYNC_CLAIM=true):
+   *     HTTP/1.1 202 Accepted
+   *     PAYMENT-RESPONSE: <base64 settlement receipt>
+   *     {
+   *       "success": true,
+   *       "claimPending": true,
+   *       "cid": "bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq",
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *       "x402": {
+   *         "payer": "0x0000000000000000000000000000000000000001",
+   *         "scheme": "exact",
+   *         "network": "eip155:8453",
+   *         "reference": "0x...",
+   *         "facilitator": "coinbase",
+   *         "amountAtomic": "2000",
+   *         "amountUsdc": 0.002,
+   *         "requiredUsdc": 0.002
+   *       }
+   *     }
+   *
+   * @apiError UnprocessableEntity Invalid input, underpayment, or a failure before the BCH funding tx was broadcast (no USDC settles).
+   * @apiError PaymentRequired Missing or invalid PAYMENT-SIGNATURE header (402 challenge).
    */
   async generatePinClaim (ctx) {
     try {
@@ -440,6 +508,78 @@ class IpfsRESTControllerLib {
     }
   }
 
+  /**
+   * @api {get} /ipfs/claim-status/:cid Get the async claim status for a CID
+   * @apiPermission public
+   * @apiName GetClaimStatus
+   * @apiGroup REST BCH
+   * @apiDescription Read-only claim-status lookup backed by the x402 settlement
+   * ledger. Use this to poll the progress of a paid pin claim created by
+   * `POST /ipfs/generatePinClaim` when `X402_ASYNC_CLAIM=true` (the 202 path).
+   * No payment header is required and no pin-service round trip is made: this
+   * is a fast ledger read.
+   *
+   * `status` is one of:
+   * - `pending`: the BCH funding tx was broadcast and the claim is queued or in
+   *   progress (`claim_pending`), or a verified payment has not settled yet.
+   *   Poll every few seconds.
+   * - `settled`: the Pin Claim tx was broadcast; `claimTxid` is present.
+   * - `failed`: the claim phase exhausted its retries. `paymentTxid` is still
+   *   present (the funding tx exists on chain, USDC already settled) and
+   *   `error` holds the last error message. Re-POSTing the CID does not charge
+   *   again; an operator can re-run `POST /ipfs/createPinClaim` with the stored
+   *   `paymentTxid`.
+   *
+   * Returns **404** when the ledger has no funded claim record for the CID
+   * (unknown CID, or only a pre-funding failed record with no `paymentTxid`).
+   *
+   * @apiParam {String} cid Content Identifier (CID) to look up (required, URL parameter).
+   *
+   * @apiExample Example usage:
+   * curl -H "Content-Type: application/json" -X GET \
+   * localhost:5040/ipfs/claim-status/bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq
+   *
+   * @apiSuccess {String} status Claim status: `pending`, `settled`, or `failed`.
+   * @apiSuccess {String} cid Content Identifier the record belongs to.
+   * @apiSuccess {String} paymentTxid TXID of the BCH funding transaction broadcast by the stager.
+   * @apiSuccess {String} [claimTxid] TXID of the Pin Claim transaction. Present when `status` is `settled`.
+   * @apiSuccess {String} [error] Last claim-phase error message. Present when `status` is `failed`.
+   *
+   * @apiSuccessExample {json} Success-Response (pending):
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "status": "pending",
+   *       "cid": "bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq",
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c"
+   *     }
+   *
+   * @apiSuccessExample {json} Success-Response (settled):
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "status": "settled",
+   *       "cid": "bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq",
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *       "claimTxid": "6f3c9d2e4a1b8c7d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5"
+   *     }
+   *
+   * @apiSuccessExample {json} Success-Response (failed):
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "status": "failed",
+   *       "cid": "bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq",
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *       "error": "pin claim broadcast failed: ..."
+   *     }
+   *
+   * @apiError NotFound No funded claim record for this CID.
+   *
+   * @apiErrorExample {json} Error-Response:
+   *     HTTP/1.1 404 Not Found
+   *     {
+   *       "status": 404,
+   *       "error": "Not Found"
+   *     }
+   */
   // Read-only claim-status lookup backed by the settlement ledger
   // (GET /ipfs/claim-status/:cid). Public: no payment header required. Returns
   // 404 when the ledger has no funded claim record for the CID.
