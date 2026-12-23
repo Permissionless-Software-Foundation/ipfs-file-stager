@@ -111,6 +111,10 @@ npm run smoke                      # read-only: claim state for a known CID
 node test/smoke.mjs pin            # live: uploads ~70 bytes and pays the quote (costs ~$0.01)
 ```
 
+`npm run smoke` defaults to an x402-settled CID, so a healthy run prints a receipt and spends
+nothing; pass a CID to check any other pin. A 404 prints a note instead of raw JSON: the CID may
+belong to a pin made through the BCH rail, which the x402 ledger does not track (see `skill.md`).
+
 The smoke test spends real money when you run the `pin` mode. That is intentional — a
 mock of a payment flow proves nothing — but be aware of it in CI.
 
