@@ -46,44 +46,41 @@ private documents. There is no private-storage option on this endpoint.
   minutes while the IPFS network warms up; payment and claim-status still work.
 - **A receipt is not proof of availability** — see the verification section.
 
-## Pricing (measured)
+## Pricing (USDC)
 
-The 402 amount is computed from the council-set rate `satsPerMb` (from the pin
-service's payment-address surface; 5,700 sats/MB at the 2026-12-23 epoch), the
-BCH/USD spot rate (+10% buffer), and a 0.01 USDC minimum charge:
+**BCH side — the protocol fee (PS010 §3), pro-rated by bytes.** This is what the
+stager pays the pin service (council-set `satsPerMb`; 5,700 sats/MB at the
+2026-12-23 epoch):
 
 ```
-mbUnits  = max(1, ceil(bytes / 1,000,000))            # WHOLE megabytes, minimum 1 unit
-sats     = max(satsPerMb * mbUnits, 546)               # 546 sats = BCH dust floor
-usd      = (sats / 1e8) * BCH_USD * 1.1                # 1.1 = spot buffer
-amount   = max(usd, 0.01) USDC, rounded UP to 6 decimals
+sats = max( ceil(bytes / 1e6 * satsPerMb), ceil(0.1 * satsPerMb), 546 )
 ```
 
-**Measured quotes, 2026-12-23 (same code, satsPerMb 5700, spot ≈ $182):**
-_(quotes measured 2026-12-23 at commit `3d2690b7`; re-measure after any pricing change)_
+**USDC (x402) price — $0.02 per MB, pro-rated by bytes**, with a 0.01 USDC minimum
+charge and a floor at the PS010 BCH cost (× 1.1 spot buffer) so the service never
+charges below what the pin costs:
 
-| file size | mbUnits | sats | quoted USDC |
-|---|---|---|---|
-| 51,200 B (50 KB) | 1 | 5,700 | **0.011452** |
-| 1,000,001 B (just over 1 MB) | 2 | 11,400 | **0.022904** |
-| 1,200,000 B (1.2 MB) | 2 | 11,400 | **0.022904** |
-| 5,000,000 B (5 MB) | 5 | 28,500 | **0.057258** |
+```
+usdc   = max( (bytes / 1,000,000) * 0.02, 0.01, (sats / 1e8) * BCH_USD * 1.1 )
+amount = usdc rounded UP to 6 decimals (USDC atomic units)
+```
 
-So: **anything up to 1,000,000 bytes is one unit — ~0.0114 USDC** (the 1-MB unit, not
-the 546-sat dust floor, is what binds below 1 MB; the 0.01 USDC minimum charge binds
-if BCH/USD drops below ~$160). **There is a 1 MB cliff:** `ceil(bytes/1e6)` means
-1,000,001 bytes bills as **two** units (double the price of exactly 1,000,000) —
-stage files just under 1 MB if the boundary matters to you. Note the distinction from the PSFFPP
-**CLI** (`file-stage-cli`), which bills in 100 KB units (ceil(satsPerMb/10) = 570 sats
-for a 45 KB file, paid in BCH). Same protocol, different billing granularity — the
-stager (x402/USDC) bills whole MB units; the 0.01 USDC minimum means both land near
-a cent for small files.
+| bytes | PS010 sats (BCH side) | **quoted USDC** |
+|---|---|---|
+| 44 | 570 | **0.01** (minimum) |
+| 1,000,000 | 5,700 | **0.02** |
+| 1,000,001 | 5,701 | **0.020001** |
+| 1,200,000 | 6,840 | **0.024** |
+| 5,000,000 | 28,500 | **0.10** |
+| 10,000,000 | 57,000 | **0.20** |
 
-**The empty-body probe returns the floor quote, not a per-file quote.**
-`POST /ipfs/generatePinClaim` with `{}` has no CID/size to price, so it answers 402 with
-the **minimum charge** — observed 11,421 atomic (0.011421 USDC) on 23 Dec. The small
-differences between that and the 51,200 B quote (11,452) are spot-rate drift between
-calls, not file size — both are one unit at the floor.
+There is **no pricing cliff** — the charge is continuous in bytes. BCH/USD moves only
+matter if the PS010 cost cover rises above the $0.02/MB meter (at spot ≈ $182.6 it
+does not).
+
+**The empty-body probe returns the minimum charge.** `POST /ipfs/generatePinClaim`
+with `{}` has no CID/size to price, so it answers 402 with the floor quote — **0.01
+USDC (10000 atomic)** under this pricing. Always read the 402 for *your* request.
 
 ## The flow
 
@@ -118,6 +115,8 @@ calls, not file size — both are one unit at the floor.
 - **`x402.reference`** (`0x…` nonce) = the x402 payment reference, not a tx hash.
 
 ### Real example responses (production, 2026-12-23)
+
+_(captured under the pre-2026-12-23-evening pricing: whole-MB billing, so a small file quoted 0.011267. Under the current $0.02/MB pro-rata pricing a small file quotes 0.01 USDC = 10000 atomic.)_
 
 402 `PAYMENT-REQUIRED` (decoded, trimmed):
 
@@ -234,9 +233,9 @@ loop.
   `{}`. If a proxy duplicates the header (two identical lines), decode the **first** one.
 - `amount` is in USDC atomic units (6 decimals): `10000` = 0.01 USDC.
 - The stager pays the BCH side from its own wallet — you never need BCH.
-- Small files are billed as one whole megabyte (≈0.0114 USDC at current spot); the
-  0.01 USDC minimum only binds if BCH/USD falls below ~$160. The quote in the 402 is
-  authoritative.
+- USDC price is $0.02 per MB pro-rated by bytes (44 B → 0.01 minimum; 1 MB → 0.02).
+  The PS010 cost-cover floor only binds if BCH/USD rises far enough that the pin cost
+  exceeds $0.02/MB. The quote in the 402 is authoritative.
 - Probe recipe (directory/monitoring use): `POST /ipfs/generatePinClaim` with an
   **empty JSON body** returns 402 with full payment metadata without staging anything.
   A valid body with an unstaged CID returns **409** (deliberate — see above). The
