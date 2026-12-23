@@ -217,6 +217,17 @@ receipt proves the **claim and its term**. Three separate checks:
 - **sha256 for integrity** — hash the fetched bytes and compare with the sha256 of what
   you uploaded; equal = the same bytes.
 
+**Claim settled is not the same as available — the pin has two stages.** The claim
+transaction can be on-chain (`claim-status: settled`, `claimTxid` mined) while the pin
+service is still downloading the bytes: `pin-status` reports `dataPinned: false` with
+`downloadTries` and `nextRetryAt`. A failed download backs off ~10 minutes before the next
+attempt. On a real run (2026-12-23, 39 B, `bafkreidqtblk…`) `settled` was 20:46:12Z and
+`dataPinned: true` at 21:04:53Z — 18 minutes apart — and while the download was pending the
+gateway **hung (0 bytes, no 404)** rather than answering. Give a fetch a timeout, check
+`dataPinned` first, and retry after `nextRetryAt` instead of re-pinning. (The MCP package
+exposes the same fields in snake_case: `data_pinned` / `download_tries` / `next_retry_at` /
+`valid_claim`; `valid_claim: null` means not evaluated yet — only `false` means rejected.)
+
 ## Failure and recovery semantics (idempotency)
 
 - **No charge before you sign.** Any **4xx** returned *before* you send

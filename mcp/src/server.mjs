@@ -15,6 +15,7 @@
  *   PSFFPP_X402_BASE_URL   default https://file-hosting.cashstack.nl
  *   PSFFPP_RETRIEVAL_BASE_URL  base of the consumer instance that serves
  *                          GET /ipfs/download/<cid> (default https://free-bch.fullstack.cash)
+ *   PSFFPP_PIN_SERVICE_URL base for the pin-status lookup (default: RETRIEVAL_BASE)
  *   X402_KEY_FILE          path to a 0600 file holding the EVM private key
  *   X402_PRIVATE_KEY       alternatively, the key itself (env)
  *   X402_MAX_ATOMIC        refuse to pay more than this (default 20000 = $0.02)
@@ -43,6 +44,8 @@ const BASE_URL = (process.env.PSFFPP_X402_BASE_URL || 'https://file-hosting.cash
 // The x402 stager has no download route; the consumer instance serves /ipfs/download/<cid>.
 const RETRIEVAL_BASE = (process.env.PSFFPP_RETRIEVAL_BASE_URL || 'https://free-bch.fullstack.cash').replace(/\/+$/, '')
 const retrievalUrl = (cid) => `${RETRIEVAL_BASE}/ipfs/download/${cid}`
+// The pin-status record lives on the consumer instance too (second stage: dataPinned).
+const PIN_SERVICE_URL = (process.env.PSFFPP_PIN_SERVICE_URL || RETRIEVAL_BASE).replace(/\/+$/, '')
 const NETWORK = process.env.X402_NETWORK || 'eip155:8453'
 const MAX_ATOMIC = BigInt(process.env.X402_MAX_ATOMIC || '20000')
 const POLL_MS = Number(process.env.PSFFPP_POLL_MS || 2000)
@@ -79,9 +82,13 @@ async function payer () {
   let key = process.env.X402_PRIVATE_KEY
   if (!key) {
     const file = process.env.X402_KEY_FILE || `${process.env.HOME}/.config/psffpp-x402/key`
-    key = (await readFile(file, 'utf8')).trim()
+    try {
+      key = (await readFile(file, 'utf8')).trim()
+    } catch (e) {
+      throw new Error(`no wallet key at ${file} (${e.code || e.message}); set X402_KEY_FILE or X402_PRIVATE_KEY — nothing was uploaded or paid`)
+    }
   }
-  if (!key) throw new Error('no EVM key: set X402_KEY_FILE or X402_PRIVATE_KEY')
+  if (!key) throw new Error('no EVM key: set X402_KEY_FILE or X402_PRIVATE_KEY — nothing was uploaded or paid')
   const account = privateKeyToAccount(key.startsWith('0x') ? key : `0x${key}`)
   const core = new X402Client()
   registerExactEvmScheme(core, { signer: account })
@@ -206,6 +213,9 @@ server.tool(
   },
   async ({ path, content_base64, filename, max_atomic }) => {
     if (!content_base64 && !path) throw new Error('give either path or content_base64')
+    // Resolve the wallet BEFORE uploading: upload publishes the bytes irreversibly,
+    // so a missing or unreadable key must fail before anything becomes public.
+    await payer()
     const bytes = content_base64
       ? Buffer.from(content_base64, 'base64')
       : await readFile(resolve(path))
@@ -283,23 +293,35 @@ server.tool(
 
 server.tool(
   'pin_status',
-  'Report the claim state for a CID: whether the pin claim exists, its BCH claim txid, whether the data is pinned, and the retrieval URL. Read-only and free.',
+  'Report the state of a CID in both stages: the claim (claim-status: pending/settled + claimTxid) and availability (pin-status: data_pinned, download_tries, file_size, next_retry_at, valid_claim). Settled only means the claim is on-chain — the pin service downloads the bytes afterwards (a failed download retries after ~10 minutes). valid_claim null = not yet evaluated (only false means rejected); availability null = the pin-service lookup failed — see pin for the error and retry, it says nothing about the pin. Read-only and free.',
   { cid: z.string().describe('IPFS CID to look up.') },
   async ({ cid }) => {
     const claim = await claimStatus(cid)
     let pin = null
-    if (process.env.PSFFPP_PIN_SERVICE_URL) {
-      try {
-        const res = await fetchWithTimeout(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`, {}, PIN_STATUS_TIMEOUT_MS, 'pin-status lookup')
-        pin = res.ok ? await res.json() : { http_status: res.status }
-      } catch (e) { pin = { error: String(e.message || e) } }
-    }
+    try {
+      const res = await fetchWithTimeout(`${PIN_SERVICE_URL}/ipfs/pin-status/${cid}`, {}, PIN_STATUS_TIMEOUT_MS, 'pin-status lookup')
+      pin = res.ok ? await res.json() : { http_status: res.status }
+    } catch (e) { pin = { error: String(e.message || e) } }
+    const availability = pin && !pin.error && !pin.http_status
+      ? {
+          data_pinned: pin.dataPinned ?? null,
+          valid_claim: pin.validClaim ?? null,
+          download_tries: pin.downloadTries ?? null,
+          file_size: pin.fileSize ?? null,
+          last_download_attempt: pin.lastDownloadAttempt ? new Date(pin.lastDownloadAttempt).toISOString() : null,
+          next_retry_at: pin.nextRetryAt ? new Date(pin.nextRetryAt).toISOString() : null,
+          sats_paid: pin.satsPaid ?? null,
+          epoch_sats_per_mb: pin.epochSatsPerMb ?? null,
+          payment_kind: pin.paymentKind ?? null
+        }
+      : null
     const out = {
       cid,
       claim,
+      availability,
       pin,
       retrieval_url: retrievalUrl(cid),
-      note: 'claim settled means the claim is on-chain; availability is proven only by fetching and hashing the bytes'
+      note: 'two stages: claim settled means the claim is on-chain; availability is the pin service downloading the bytes — data_pinned false with next_retry_at means it is queued/retrying (a failed download backs off ~10 min), and the gateway may hang without bytes until it succeeds. valid_claim null = not evaluated yet, only false = rejected; availability null = pin-status lookup failed (see pin). A fetch + sha256 is the only proof.'
     }
     return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] }
   }

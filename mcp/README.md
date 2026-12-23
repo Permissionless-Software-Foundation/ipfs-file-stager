@@ -47,10 +47,10 @@ cent and up at today's prices — quote is authoritative).
 | `PSFFPP_QUOTE_TIMEOUT_MS` | request deadline for the unpaid 402 quote (default `30000`) |
 | `PSFFPP_PAY_TIMEOUT_MS` | request deadline for the paid POST (default `120000` — cold paid calls run ~1 min) |
 | `PSFFPP_CLAIM_STATUS_TIMEOUT_MS` | request deadline for each claim-status lookup (default `15000`) |
-| `PSFFPP_PIN_STATUS_TIMEOUT_MS` | request deadline for the optional pin-status lookup when `PSFFPP_PIN_SERVICE_URL` is set (default `15000`) |
+| `PSFFPP_PIN_STATUS_TIMEOUT_MS` | request deadline for the pin-status lookup (default `15000`) |
 | `PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS` | consecutive claim-status lookup errors tolerated while polling before reporting `claim_status: "unknown"` (default `3`) |
 | `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
-| `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
+| `PSFFPP_PIN_SERVICE_URL` | base for `GET <base>/ipfs/pin-status/<cid>` (the availability half of `pin_status`); default = `PSFFPP_RETRIEVAL_BASE_URL` (`https://free-bch.fullstack.cash`) |
 
 The server never prints the key. It pays with the same `@x402/core` client the reference
 client in `../examples/x402-pin-client.mjs` uses, and it will not exceed the cap for any
@@ -108,6 +108,32 @@ That is a real response from the smoke test on 2026-12-23, not a mock: `pin_stat
 same CID reports the claim broadcast while it is still unconfirmed, which is the honest
 state — see `../skill.md`, which is the source of truth for every field and every failure
 mode (the 409 unstaged case, the post-payment recovery path, the one-year term).
+
+## Two stages: claim, then download
+
+`claim-status: settled` only means the **claim transaction is on-chain**. The pin service
+then **downloads the bytes** in a second stage — a failed download backs off ~10 minutes
+before the next attempt. On a real run (2026-12-23, 39 B, `bafkreidqtblk…`) `settled` was at
+20:46:12Z and `dataPinned: true` at 21:04:53Z — 18 minutes apart — and while the download was
+pending the gateway hung (0 bytes) rather than returning 404. `pin_status` surfaces that
+second stage in `availability`:
+
+```json
+"availability": { "data_pinned": false, "valid_claim": true, "download_tries": 1,
+                  "file_size": null, "last_download_attempt": "2026-12-23T20:54:19.000Z",
+                  "next_retry_at": "2026-12-23T21:04:19.000Z", "sats_paid": 600,
+                  "epoch_sats_per_mb": 5700, "payment_kind": "bch-pool" }
+```
+
+So `claim: settled` + `data_pinned: false` means *claim done, download queued, retry at
+`next_retry_at`* — not a pin yet.
+
+Two null meanings, don't misread them: **`valid_claim: null` is "not evaluated yet"** (our
+own record still had `validClaim: null` after `dataPinned: true`; only `false` means the
+claim was rejected), and **`availability: null` is "the pin-service lookup failed"** — the
+raw `pin` field carries the error, retry; it says nothing about the pin or the CID. `pin_file` also resolves the wallet before uploading:
+upload publishes the bytes irreversibly, so a missing key now fails with
+`no wallet key at <path> … nothing was uploaded or paid` instead of publishing first.
 
 ## Three checks, don't collapse them
 
