@@ -76,9 +76,11 @@ amount = usdc rounded UP to 6 decimals (USDC atomic units)
 | 5,000,000 | 28,500 | **0.10** |
 | 10,000,000 | 57,000 | **0.20** |
 
-**What you pay vs what the pin costs (disclosed, not discovered):** **at today's BCH
-rate the pin is about half of what you pay; if BCH roughly doubles, the pin alone is
-the whole price and the cost floor starts lifting the quote.** (The pin is the PS010
+**What you pay vs what the pin costs (disclosed, not discovered):** **we charge about
+twice what the pin costs, at every size. Under one cent the minimum applies, so small
+files pay ~10× the pin cost — that's the price of a call, not of the bytes.** At today's
+BCH rate the pin is about half of what you pay; if BCH roughly doubles, the pin alone
+is the whole price and the cost floor starts lifting the quote. (The pin is the PS010
 `requiredSatsBCH` fee; the cost floor is the USDC equivalent of the PS010 sats × 1.1
 spot buffer, applied automatically.) Exact integer arithmetic:
 `usdcPerMbAtomic = round(X402_USDC_PER_MB × 1e6)`;
