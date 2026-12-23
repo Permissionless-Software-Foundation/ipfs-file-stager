@@ -74,5 +74,15 @@ describe('#IPFS-REST-Router', () => {
         )
       }
     })
+
+    it('should register GET /ipfs/claim-status/:cid', () => {
+      const app = { use: () => {} }
+      uut.attach(app)
+
+      const layer = uut.router.stack.find(
+        l => l.path === '/ipfs/claim-status/:cid' && l.methods.includes('GET')
+      )
+      assert.isOk(layer, 'claim-status route must be registered')
+    })
   })
 })

@@ -18,6 +18,7 @@ import { createCidSizeResolver } from '../lib/x402/cid-size-resolver.js'
 import {
   buildX402Routes,
   getX402Settings,
+  isAsyncClaimEnabled,
   createAuthHeader,
   getFacilitatorConnectionOptions,
   resolveProtectedRoute
@@ -113,7 +114,8 @@ export function applyX402KoaStack (app, opts = {}) {
 
   wlogger.info(
     `x402 v2 middleware enabled for ${resolveProtectedRoute(cfg.apiPrefix)}; ` +
-    `dynamic council pricing in USDC [facilitators: ${connectionOpts.map(o => o.name).join(', ') || 'injected'}] [settle: ${strategy}]`
+    `dynamic council pricing in USDC [facilitators: ${connectionOpts.map(o => o.name).join(', ') || 'injected'}] [settle: ${strategy}] ` +
+    `[async claim: ${isAsyncClaimEnabled(cfg) ? 'on' : 'off'}]`
   )
 
   // eslint-disable-next-line new-cap

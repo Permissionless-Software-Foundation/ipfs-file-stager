@@ -421,10 +421,25 @@ export function getFacilitatorConnectionOptions () {
   })
 }
 
+// Whether the async paid-pin-claim fork (Option B: fund sync, claim async) is
+// enabled. X402_ASYNC_CLAIM is read at call time so a restart-only env flip
+// and tests work; falls back to config.x402.asyncClaimEnabled. Default off.
+export function isAsyncClaimEnabled (cfg = config) {
+  const raw = process.env.X402_ASYNC_CLAIM
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const normalized = String(raw).trim().toLowerCase()
+    if (['false', '0', 'no', 'off'].includes(normalized)) return false
+    if (['true', '1', 'yes', 'on'].includes(normalized)) return true
+  }
+  return Boolean(cfg?.x402?.asyncClaimEnabled)
+}
+
 export function getX402Settings () {
   return {
     enabled: Boolean(config.x402?.enabled),
     bazaarEnabled: Boolean(config.x402?.bazaarEnabled),
+    asyncClaim: Boolean(config.x402?.asyncClaimEnabled),
+    asyncClaimStartDelayMs: config.x402?.asyncClaimStartDelayMs,
     activeFacilitatorKeys: getActiveFacilitatorKeys(),
     facilitatorUrl: config.x402?.facilitatorUrl,
     primaryFacilitator: config.x402?.primaryFacilitator || 'cdp',

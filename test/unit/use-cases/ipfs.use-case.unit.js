@@ -1264,9 +1264,11 @@ describe('#ipfs-use-case', () => {
         assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
       })
 
-      it('should ignore a ledger record that is not settled even if it has a claimTxid', async () => {
+      it('should ignore a pre-broadcast failed ledger record even if it has a claimTxid', async () => {
         sandbox.stub(uut, '_getPinRecord').resolves(null)
-        await seedSettledClaim({ status: 'failed' })
+        // Pre-broadcast failure: unconsumed, failurePhase 'fund' (never
+        // claim-phase), so it must not trigger claimPending dedupe.
+        await seedSettledClaim({ status: 'failed', consumed: false, failurePhase: 'fund' })
 
         assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
       })
@@ -1291,6 +1293,133 @@ describe('#ipfs-use-case', () => {
 
         assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
       })
+
+      it('should report claimPending (with paymentTxid, no claimTxid) for a claim_pending record within TTL', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await uut.settlementLedger.reservePayment({ reference: 'pending-ref-1', cid: CID, filename: 'test.txt' })
+        await uut.settlementLedger.markClaimPending({
+          reference: 'pending-ref-1',
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          cid: CID,
+          filename: 'test.txt'
+        })
+
+        const result = await uut.checkAlreadyPinned({ cid: CID })
+
+        assert.deepEqual(result, {
+          alreadyPinned: false,
+          claimPending: true,
+          cid: CID,
+          paymentTxid: LEDGER_PAYMENT_TXID
+        })
+        assert.notProperty(result, 'claimTxid')
+      })
+
+      it('should ignore a claim_pending record older than the dedupe TTL', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        const old = new Date(Date.now() - 3 * 60 * 60 * 1000)
+        await Model.create({
+          reference: 'pending-old-ref',
+          status: 'claim_pending',
+          consumed: true,
+          cid: CID,
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          claimPendingAt: old,
+          createdAt: old,
+          updatedAt: old
+        })
+
+        assert.isNull(await uut.checkAlreadyPinned({ cid: CID }))
+      })
+
+      it('should report claimPending + claimFailed for a claim-phase failed record within TTL', async () => {
+        sandbox.stub(uut, '_getPinRecord').resolves(null)
+        await uut.settlementLedger.reservePayment({ reference: 'claim-failed-ref', cid: CID, filename: 'test.txt' })
+        await uut.settlementLedger.markClaimPending({
+          reference: 'claim-failed-ref',
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          cid: CID,
+          filename: 'test.txt'
+        })
+        await uut.settlementLedger.markClaimFailed({
+          reference: 'claim-failed-ref',
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          error: new Error('claim exhausted')
+        })
+
+        const result = await uut.checkAlreadyPinned({ cid: CID })
+
+        assert.deepEqual(result, {
+          alreadyPinned: false,
+          claimPending: true,
+          cid: CID,
+          paymentTxid: LEDGER_PAYMENT_TXID,
+          claimFailed: true
+        })
+        assert.notProperty(result, 'claimTxid')
+      })
+    })
+  })
+
+  describe('#getClaimStatus', () => {
+    const PID = 'bafybeigetclaimstatuspendingcid' + 'a'.repeat(10)
+
+    it('should return pending for a claim_pending record', async () => {
+      await uut.settlementLedger.reservePayment({ reference: 'status-pending', cid: PID, filename: 'test.txt' })
+      await uut.settlementLedger.markClaimPending({
+        reference: 'status-pending',
+        paymentTxid: PAYMENT_TXID,
+        cid: PID,
+        filename: 'test.txt'
+      })
+
+      const result = await uut.getClaimStatus({ cid: PID })
+      assert.deepEqual(result, { status: 'pending', cid: PID, paymentTxid: PAYMENT_TXID })
+    })
+
+    it('should return settled with claimTxid for a settled record', async () => {
+      const claimTxid = 'ab'.repeat(32)
+      await uut.settlementLedger.reservePayment({ reference: 'status-settled', cid: PID, filename: 'test.txt' })
+      await uut.settlementLedger.markSettled({
+        reference: 'status-settled',
+        paymentTxid: PAYMENT_TXID,
+        claimTxid,
+        cid: PID,
+        filename: 'test.txt'
+      })
+
+      const result = await uut.getClaimStatus({ cid: PID })
+      assert.deepEqual(result, { status: 'settled', cid: PID, paymentTxid: PAYMENT_TXID, claimTxid })
+    })
+
+    it('should return failed with the error message for a claim-phase failed record', async () => {
+      await uut.settlementLedger.reservePayment({ reference: 'status-failed', cid: PID, filename: 'test.txt' })
+      await uut.settlementLedger.markClaimPending({
+        reference: 'status-failed',
+        paymentTxid: PAYMENT_TXID,
+        cid: PID,
+        filename: 'test.txt'
+      })
+      await uut.settlementLedger.markClaimFailed({
+        reference: 'status-failed',
+        paymentTxid: PAYMENT_TXID,
+        error: new Error('claim exhausted')
+      })
+
+      const result = await uut.getClaimStatus({ cid: PID })
+      assert.equal(result.status, 'failed')
+      assert.equal(result.cid, PID)
+      assert.equal(result.paymentTxid, PAYMENT_TXID)
+      assert.include(result.error, 'claim exhausted')
+    })
+
+    it('should return null when there is no funded claim record (404)', async () => {
+      assert.isNull(await uut.getClaimStatus({ cid: CID }))
+    })
+
+    it('should return null for a verify record without a paymentTxid (pre-broadcast)', async () => {
+      await uut.settlementLedger.reservePayment({ reference: 'status-verify-only', cid: PID, filename: 'test.txt' })
+      assert.isNull(await uut.getClaimStatus({ cid: PID }))
     })
   })
 
@@ -2321,6 +2450,180 @@ describe('#ipfs-use-case', () => {
         assert.isTrue(log.getCalls().some(c =>
           String(c.args[0]).includes(`[x402] pin claim succeeded on attempt 2/3 for paymentTxid ${BCH_FUNDING_TXID}`)
         ))
+      })
+    })
+
+    describe('async claim fork (X402_ASYNC_CLAIM)', () => {
+      const PAYMENT_TX = {
+        txid: BCH_FUNDING_TXID,
+        vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }]
+      }
+
+      function makeRunner (overrides = {}) {
+        return {
+          enqueue: sandbox.stub().returns(Promise.resolve()),
+          ...overrides
+        }
+      }
+
+      afterEach(() => {
+        delete process.env.X402_ASYNC_CLAIM
+      })
+
+      it('flag off: sync path unchanged (claim + markSettled, no claimPending)', async () => {
+        uut.config.x402.asyncClaimEnabled = false
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([PAYMENT_TX])
+        const runner = makeRunner()
+        uut.claimRunner = runner
+        const pendingSpy = sandbox.spy(uut.settlementLedger, 'markClaimPending')
+        const settledSpy = sandbox.spy(uut.settlementLedger, 'markSettled')
+        const nonce = '0x' + 'a1'.repeat(32)
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+
+        assert.isTrue(result.success)
+        assert.isUndefined(result.claimPending)
+        assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(result.claimTxid, 'fake-claim-txid')
+        assert.isFalse(pendingSpy.called, 'flag off must never markClaimPending')
+        assert.isTrue(settledSpy.calledOnce)
+        assert.isFalse(runner.enqueue.called, 'flag off must never enqueue a background claim')
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'settled')
+        assert.equal(record.claimTxid, 'fake-claim-txid')
+      })
+
+      it('flag on: broadcasts funding, marks claim_pending, enqueues, returns async response', async () => {
+        uut.config.x402.asyncClaimEnabled = true
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const claimStub = sandbox.stub(uut, 'createPinClaim')
+        const runner = makeRunner()
+        uut.claimRunner = runner
+        const pendingSpy = sandbox.spy(uut.settlementLedger, 'markClaimPending')
+        const settledSpy = sandbox.spy(uut.settlementLedger, 'markSettled')
+        const nonce = '0x' + 'b2'.repeat(32)
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+
+        assert.isTrue(result.success)
+        assert.isTrue(result.claimPending)
+        assert.equal(result.cid, CID)
+        assert.equal(result.paymentTxid, BCH_FUNDING_TXID)
+        assert.equal(result.x402.payer, PAYER)
+        assert.equal(result.x402.amountAtomic, REQUIRED_1MB_ATOMIC)
+        assert.notProperty(result, 'claimTxid')
+        assert.isTrue(sendStub.calledOnce, 'funding happens synchronously exactly once')
+        assert.isFalse(claimStub.called, 'claim must not run in the handler')
+        assert.isTrue(pendingSpy.calledOnce, 'markClaimPending must run before returning')
+        assert.equal(pendingSpy.firstCall.args[0].reference, nonce)
+        assert.equal(pendingSpy.firstCall.args[0].paymentTxid, BCH_FUNDING_TXID)
+        assert.isFalse(settledSpy.called, 'handler must not mark settled in the async flow')
+        assert.isTrue(runner.enqueue.calledOnce)
+        assert.deepEqual(runner.enqueue.firstCall.args[0], {
+          cid: CID,
+          filename: 'test.txt',
+          reference: nonce,
+          paymentTxid: BCH_FUNDING_TXID
+        })
+
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'claim_pending')
+        assert.isTrue(record.consumed)
+        assert.equal(record.paymentTxid, BCH_FUNDING_TXID)
+        assert.isNull(record.claimTxid)
+
+        // Funding lock is released before the background claim starts.
+        assert.equal(uut.fundingLocks.size, 0)
+      })
+
+      it('flag on + funding fails: throws, marks failed (sync semantics), never marks pending or enqueues', async () => {
+        uut.config.x402.asyncClaimEnabled = true
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(null)
+        const runner = makeRunner()
+        uut.claimRunner = runner
+        const pendingSpy = sandbox.spy(uut.settlementLedger, 'markClaimPending')
+        const nonce = '0x' + 'c3'.repeat(32)
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.include(err.message, 'Failed to broadcast the BCH payment')
+        }
+
+        assert.isFalse(pendingSpy.called)
+        assert.isFalse(runner.enqueue.called)
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'failed')
+        assert.isFalse(record.consumed, 'pre-broadcast failure stays unconsumed (no 202, no USDC settle)')
+      })
+
+      it('flag on + markClaimPending throws: error propagates, markFailed keeps paymentTxid, never enqueues', async () => {
+        uut.config.x402.asyncClaimEnabled = true
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        const runner = makeRunner()
+        uut.claimRunner = runner
+        sandbox.stub(uut.settlementLedger, 'markClaimPending').rejects(new Error('ledger write failed'))
+        const nonce = '0x' + 'd4'.repeat(32)
+
+        try {
+          await uut.generatePinClaim({
+            cid: CID,
+            filename: 'test.txt',
+            x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+          })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.include(err.message, 'ledger write failed')
+        }
+
+        assert.isFalse(runner.enqueue.called, 'must never enqueue without a persisted claim_pending')
+        const record = await uut.settlementLedger.getRecord(nonce)
+        assert.equal(record.status, 'failed')
+        assert.isFalse(record.consumed)
+        assert.equal(record.paymentTxid, BCH_FUNDING_TXID)
+      })
+
+      it('flag on + prior paymentTxid: reuses the on-chain txid and does not re-fund', async () => {
+        uut.config.x402.asyncClaimEnabled = true
+        const STORED_TXID = 'ef'.repeat(32)
+        const nonce = '0x' + 'e5'.repeat(32)
+        await uut.settlementLedger.markFailed({
+          reference: nonce,
+          paymentTxid: STORED_TXID,
+          error: new Error('previous attempt failed')
+        })
+        const sendStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([
+          { txid: STORED_TXID, vout: [{ value: 2000, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }] }
+        ])
+        const runner = makeRunner()
+        uut.claimRunner = runner
+
+        const result = await uut.generatePinClaim({
+          cid: CID,
+          filename: 'test.txt',
+          x402Payment: makePayment(REQUIRED_1MB_ATOMIC, { nonce })
+        })
+
+        assert.isTrue(result.claimPending)
+        assert.equal(result.paymentTxid, STORED_TXID)
+        assert.isFalse(sendStub.called, 'must not broadcast a second funding tx')
+        assert.isTrue(runner.enqueue.calledOnce)
+        assert.equal(runner.enqueue.firstCall.args[0].paymentTxid, STORED_TXID)
       })
     })
   })

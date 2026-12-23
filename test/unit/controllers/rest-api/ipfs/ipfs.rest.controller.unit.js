@@ -482,5 +482,60 @@ describe('#IPFS REST API', () => {
         assert.include(err.message, 'underpaid')
       }
     })
+
+    it('should set 202 when the async flow returns claimPending:true', async () => {
+      ctx.request.body = { cid: 'bafy', filename: 'f.txt' }
+      const stub = sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').resolves({
+        success: true,
+        claimPending: true,
+        cid: 'bafy',
+        paymentTxid: 'bch-txid'
+      })
+
+      await uut.generatePinClaim(ctx)
+
+      assert.isTrue(stub.calledOnce)
+      assert.equal(ctx.status, 202)
+      assert.isTrue(ctx.body.claimPending)
+    })
+
+    it('should set 200 when the sync flow returns a claimTxid', async () => {
+      ctx.request.body = { cid: 'bafy', filename: 'f.txt' }
+      sandbox.stub(uut.useCases.ipfs, 'generatePinClaim').resolves({
+        success: true,
+        paymentTxid: 'bch-txid',
+        claimTxid: 'claim-txid'
+      })
+
+      await uut.generatePinClaim(ctx)
+
+      assert.equal(ctx.status, 200)
+    })
+  })
+
+  describe('#getClaimStatus', () => {
+    it('should return the claim status body for a known CID', async () => {
+      ctx.params = { cid: 'bafy' }
+      const payload = { status: 'pending', cid: 'bafy', paymentTxid: 'txid' }
+      const stub = sandbox.stub(uut.useCases.ipfs, 'getClaimStatus').resolves(payload)
+
+      await uut.getClaimStatus(ctx)
+
+      assert.isTrue(stub.calledOnceWith({ cid: 'bafy' }))
+      assert.deepEqual(ctx.body, payload)
+    })
+
+    it('should return 404 when there is no claim record for the CID', async () => {
+      ctx.params = { cid: 'unknown-cid' }
+      sandbox.stub(uut.useCases.ipfs, 'getClaimStatus').resolves(null)
+
+      try {
+        await uut.getClaimStatus(ctx)
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, 'No claim record for CID unknown-cid')
+      }
+    })
   })
 })
