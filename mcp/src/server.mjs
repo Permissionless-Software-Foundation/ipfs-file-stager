@@ -23,6 +23,7 @@
  *   PSFFPP_QUOTE_TIMEOUT_MS         default 30000
  *   PSFFPP_PAY_TIMEOUT_MS           default 120000 (paid POST; cold calls can take ~1 min)
  *   PSFFPP_CLAIM_STATUS_TIMEOUT_MS  default 15000
+ *   PSFFPP_PIN_STATUS_TIMEOUT_MS    default 15000 (optional pin-status lookup)
  *   PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS  default 3 (consecutive lookup errors before 'unknown')
  *
  * The server never prints the key and never pays above the cap. Files are
@@ -50,7 +51,13 @@ const UPLOAD_TIMEOUT_MS = Number(process.env.PSFFPP_UPLOAD_TIMEOUT_MS || 60000)
 const QUOTE_TIMEOUT_MS = Number(process.env.PSFFPP_QUOTE_TIMEOUT_MS || 30000)
 const PAY_TIMEOUT_MS = Number(process.env.PSFFPP_PAY_TIMEOUT_MS || 120000)
 const CLAIM_STATUS_TIMEOUT_MS = Number(process.env.PSFFPP_CLAIM_STATUS_TIMEOUT_MS || 15000)
+const PIN_STATUS_TIMEOUT_MS = Number(process.env.PSFFPP_PIN_STATUS_TIMEOUT_MS || 15000)
 const CLAIM_MAX_CONSECUTIVE_ERRORS = Number(process.env.PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS || 3)
+
+function pollWindowLabel () {
+  const seconds = Math.round((POLL_TRIES * POLL_MS) / 1000)
+  return seconds >= 60 ? `${Math.round(seconds / 60)} minutes` : `${seconds} seconds`
+}
 
 // fetch with an explicit deadline: undici defaults to 300 s, which would let a wedged
 // upstream (e.g. the helia addFile hang) stall a tool call for minutes.
@@ -247,7 +254,7 @@ server.tool(
 
     let claimPendingReason
     if (claim.status === 'pending') {
-      claimPendingReason = 'claim broadcast, not yet mined (BCH blocks average ~10 minutes, but a 30–40 minute gap happens; keep polling)'
+      claimPendingReason = `claim broadcast, not yet mined (BCH blocks average ~10 minutes; a 30–40 minute gap happens) — this tool polls for about ${pollWindowLabel()} (PSFFPP_POLL_TRIES × PSFFPP_POLL_MS) and then returns the last state it saw; call pin_status to keep checking`
     } else if (claim.status === 'unknown') {
       claimPendingReason = `${claim.error} — the claim may still be pending; re-check with pin_status; do not pin again`
     } else if (paid.body?.claimPending && claim.status === 'not_found') {
@@ -283,7 +290,7 @@ server.tool(
     let pin = null
     if (process.env.PSFFPP_PIN_SERVICE_URL) {
       try {
-        const res = await fetchWithTimeout(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`, {}, CLAIM_STATUS_TIMEOUT_MS, 'pin-status lookup')
+        const res = await fetchWithTimeout(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`, {}, PIN_STATUS_TIMEOUT_MS, 'pin-status lookup')
         pin = res.ok ? await res.json() : { http_status: res.status }
       } catch (e) { pin = { error: String(e.message || e) } }
     }

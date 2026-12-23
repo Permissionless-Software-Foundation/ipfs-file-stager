@@ -47,6 +47,7 @@ cent and up at today's prices — quote is authoritative).
 | `PSFFPP_QUOTE_TIMEOUT_MS` | request deadline for the unpaid 402 quote (default `30000`) |
 | `PSFFPP_PAY_TIMEOUT_MS` | request deadline for the paid POST (default `120000` — cold paid calls run ~1 min) |
 | `PSFFPP_CLAIM_STATUS_TIMEOUT_MS` | request deadline for each claim-status lookup (default `15000`) |
+| `PSFFPP_PIN_STATUS_TIMEOUT_MS` | request deadline for the optional pin-status lookup when `PSFFPP_PIN_SERVICE_URL` is set (default `15000`) |
 | `PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS` | consecutive claim-status lookup errors tolerated while polling before reporting `claim_status: "unknown"` (default `3`) |
 | `X402_NETWORK` | default `eip155:8453` (Base mainnet) |
 | `PSFFPP_PIN_SERVICE_URL` | optional; enables the availability half of `pin_status` |
@@ -96,7 +97,7 @@ at the top of `src/server.mjs` exists for that reason and must not be "fixed" by
   "payment_txid": "41ff6bd65a6a120bc924804e4fe29a8523168acc3f8818ed9b85786bc178adfd",
   "claim_txid": null,
   "claim_status": "pending",
-  "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes, but a 30–40 minute gap happens; keep polling)",
+  "claim_pending_reason": "claim broadcast, not yet mined (BCH blocks average ~10 minutes; a 30–40 minute gap happens) — this tool polls for about 3 minutes (PSFFPP_POLL_TRIES × PSFFPP_POLL_MS) and then returns the last state it saw; call pin_status to keep checking",
   "retrieval_url": "https://free-bch.fullstack.cash/ipfs/download/bafkreic…",
   "verify": "claim OP_RETURN = <marker 0x00510000> <paymentTxid> <CID> <filename>; it spends the pool payment output",
   "note": "a receipt proves the claim and its term, not that the bytes are retrievable now — fetch and hash to check"
