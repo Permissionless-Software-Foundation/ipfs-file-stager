@@ -61,10 +61,13 @@ const PAYMENT_SAT = 3329
 // Serialized P2SH32 output: value (8 bytes LE) + script length 0x23 + script.
 const P2SH32_OUTPUT_HEX = `010d00000000000023${P2SH32_LOCKING_SCRIPT}`
 
-// The pin-service quotes the PS010 §3.3 dust bound (546 sats) for small files,
-// including the Gen-5 pool address above. A 546-sat output on a 35-byte P2SH32
-// locking script is below the dust floor the node enforces for that script
-// size, so the broadcast is rejected with `dust (code 64)`.
+// Historical canary quote: the pin-service used to quote the old PS010 §3.3 dust
+// bound (546 sats) for small files, including the Gen-5 pool address above. A
+// 546-sat output on a 35-byte P2SH32 locking script is below the dust floor the
+// node enforces for that script size, so the broadcast is rejected with
+// `dust (code 64)`. PS010 now sets a flat 4,000-sat minimum payment, so this
+// quote can no longer occur in practice; the padding below stays as a defensive
+// guard for any sub-dust quote.
 const CANARY_QUOTE_SAT = 546
 
 // Dust floor used by the payment path: (output script bytes + 148) * 3.
@@ -436,10 +439,10 @@ describe('#P2SH32 payment support', () => {
     })
   })
 
-  describe('#dust floor for 546-sat quotes', () => {
+  describe('#dust floor for sub-dust (546-sat) quotes', () => {
     it('should reproduce the live failure: 546 sats is below the P2SH32 dust floor', () => {
-      // The pin-service quotes the legacy P2PKH-derived dust bound (546) for
-      // the Gen-5 pool address, but the 35-byte P2SH32 locking script has a
+      // The pin-service used to quote the legacy P2PKH-derived dust bound (546)
+      // for the Gen-5 pool address, but the 35-byte P2SH32 locking script has a
       // higher dust floor, so the node rejects the broadcast as `dust (code 64)`.
       assert.equal(P2SH32_LOCKING_SCRIPT.length / 2, 35)
       assert.equal(P2SH32_DUST_FLOOR, 549)

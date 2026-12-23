@@ -523,33 +523,33 @@ describe('#ipfs-use-case', () => {
 
   describe('#getBchCost', () => {
     it('should quote the cost in sats for a 1 MB file', async () => {
-      sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+      sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 4000 })
 
       const result = await uut.getBchCost({ sizeInMb: 1 })
 
       assert.equal(result.address, PAYOUT_ADDRESS)
-      assert.equal(result.satsRequired, 2000)
-      assert.equal(result.bchCost, 0.00002)
+      assert.equal(result.satsRequired, 4000)
+      assert.equal(result.bchCost, 0.00004)
     })
 
-    it('should apply the dust-bounded 100 KB floor to small files', async () => {
+    it('should apply the flat 4,000-sat minimum payment to small files', async () => {
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
 
-      // 10 KB is below the floor: ceil(0.1 * 2000) = 200 sats, but the BCH dust
-      // limit (546) dominates in requiredSatsBCH().
+      // 10 KB is below the floor: ceil(0.01 * 2000) = 20 sats, so the flat
+      // 4,000-sat minimum payment dominates in requiredSatsBCH().
       const result = await uut.getBchCost({ sizeInMb: 0.01 })
 
-      assert.equal(result.satsRequired, 546)
+      assert.equal(result.satsRequired, 4000)
     })
 
     it('should round the file size up to whole bytes', async () => {
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 6000 })
 
-      // 0.1000001 MB → 100001 bytes → 601 sats, above both the 600-sat 100 KB
-      // floor and the 546-sat dust limit.
-      const result = await uut.getBchCost({ sizeInMb: 0.1000001 })
+      // 0.6666667 MB -> 666667 bytes -> ceil(666667 * 6000 / 1e6) = 4001 sats,
+      // one sat above the flat 4,000-sat minimum payment.
+      const result = await uut.getBchCost({ sizeInMb: 0.6666667 })
 
-      assert.equal(result.satsRequired, 601)
+      assert.equal(result.satsRequired, 4001)
     })
 
     it('should fail closed if the quote can not be retrieved', async () => {
@@ -1443,7 +1443,8 @@ describe('#ipfs-use-case', () => {
       }
     }
 
-    // 1 MB at $0.02/MB = $0.02 (20000 atomic), above the $0.011 PS010 sats cover.
+    // 1 MB at $0.02/MB = $0.02 (20000 atomic), above the ~$0.008 PS010 sats
+    // cover (4,000-sat minimum at $182.77/BCH x1.1).
     const REQUIRED_1MB_ATOMIC = '20000'
 
     beforeEach(() => {
@@ -1458,7 +1459,7 @@ describe('#ipfs-use-case', () => {
       }
       sandbox.stub(uut, 'stat').resolves({ cid: CID, fileSize: 1000000 })
       sandbox.stub(uut, '_getPinServiceQuote').resolves({ address: PAYOUT_ADDRESS, satsPerMb: 2000 })
-      sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(500)
+      sandbox.stub(uut.pricingProvider, 'getSpotRateUsdPerBch').resolves(182.77)
       // Default: no existing pin record for this CID (fresh-CID paid path).
       sandbox.stub(uut, '_getPinRecord').resolves(null)
       // Default: the funding UTXO fetch returns a spendable UTXO (no network).
@@ -1600,10 +1601,11 @@ describe('#ipfs-use-case', () => {
       assert.equal(result.x402.amountAtomic, REQUIRED_1MB_ATOMIC)
       assert.equal(result.x402.amountUsdc, 0.02)
 
-      // The stager funded the PS010 quote itself (2000 sats for 1 MB).
+      // The stager funded the PS010 quote itself (4,000 sats: the flat minimum
+      // payment floor for 1 MB at 2,000 sats/MB).
       assert.isTrue(sendStub.calledOnce)
       assert.deepEqual(sendStub.firstCall.args[0], [
-        { address: PAYOUT_ADDRESS, amountSat: 2000 }
+        { address: PAYOUT_ADDRESS, amountSat: 4000 }
       ])
     })
 
@@ -1761,7 +1763,7 @@ describe('#ipfs-use-case', () => {
 
     it('should require the x402 amount to cover the min charge for tiny files', async () => {
       // 10 bytes -> min charge floor is $0.01 (10000 atomic); PS010 sats cover
-      // (546 sats at $500/BCH x1.1) is also below $0.01.
+      // (4,000 sats at $182.77/BCH x1.1 = ~$0.008) is below $0.01.
       uut.stat.resolves({ cid: CID, fileSize: 10 })
       sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
       sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fake-claim-txid' })
@@ -1823,7 +1825,7 @@ describe('#ipfs-use-case', () => {
 
     describe('quote authority for the replay window', () => {
       // Fresh computation for 1 MB: $0.02/MB meter = 20000 atomic
-      // (above the 11000 atomic PS010 sats cover).
+      // (above the ~8044 atomic PS010 sats cover).
       const OTHER_CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
 
       function stubPaidClaim () {

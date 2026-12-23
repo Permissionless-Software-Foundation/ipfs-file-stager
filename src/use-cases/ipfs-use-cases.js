@@ -1775,7 +1775,7 @@ class IpfsUseCases {
   //
   // The quote (payout address + sats/MB) comes from the pin-service, and the
   // amount is computed with the shared fee schedule, which already includes the
-  // locked 100 KB minimum charge. Fails closed on any error or missing field.
+  // flat 4,000-sat minimum payment. Fails closed on any error or missing field.
   async getBchCost (inObj = {}) {
     try {
       const { sizeInMb } = inObj
@@ -1784,7 +1784,7 @@ class IpfsUseCases {
         throw new Error('sizeInMb must be a finite number >= 0')
       }
 
-      // The 100 KB floor is applied inside requiredSatsBCH(), not here.
+      // The flat 4,000-sat minimum payment is applied inside requiredSatsBCH(), not here.
       const fileSizeBytes = Math.ceil(sizeInMb * 1e6)
 
       const { address, satsPerMb } = await this._getPinServiceQuote()

@@ -53,13 +53,16 @@ private documents. There is no private-storage option on this endpoint.
 
 ## Pricing (USDC)
 
-**BCH side — the protocol fee (PS010 §3), pro-rated by bytes.** This is what the
+**BCH side — the protocol fee (PS010 §3), pro-rated by bytes with a flat minimum payment.** This is what the
 stager pays the pin service (council-set `satsPerMb`; 5,700 sats/MB at the
 2026-12-23 epoch):
 
 ```
-sats = max( ceil(bytes / 1e6 * satsPerMb), ceil(0.1 * satsPerMb), 546 )
+sats = max( ceil(bytes / 1e6 * satsPerMb), 4000 )
 ```
+
+That 4,000-sat minimum payment binds for every file below 701,754 bytes
+(4,000 × 1e6 / 5,700 at 5,700 sats/MB).
 
 **USDC (x402) price — $0.02 per MB, pro-rated by bytes**, with a 0.01 USDC minimum
 charge and a floor at the PS010 BCH cost (× 1.1 spot buffer) so the service never
@@ -72,23 +75,29 @@ amount = usdc rounded UP to 6 decimals (USDC atomic units)
 
 | bytes | PS010 sats (BCH side) | **quoted USDC** | pin cost @ $182.6/BCH | charge ÷ cost |
 |---|---|---|---|---|
-| 44 | 570 | **0.01** (minimum) | 0.001041 | 9.61× (minimum binds) |
-| 500,000 | 2,850 | **0.01** | 0.005204 | 1.92× |
-| 500,001 | 2,851 | **0.010001** | 0.005206 | 1.92× |
+| 44 | 4,000 | **0.01** (minimum) | 0.007304 | 1.37× (minimum binds) |
+| 500,000 | 4,000 | **0.01** | 0.007304 | 1.37× |
+| 500,001 | 4,000 | **0.010001** | 0.007304 | 1.37× |
 | 1,000,000 | 5,700 | **0.02** | 0.010408 | 1.92× |
 | 1,000,001 | 5,701 | **0.020001** | 0.010410 | 1.92× |
 | 1,200,000 | 6,840 | **0.024** | 0.012490 | 1.92× |
 | 5,000,000 | 28,500 | **0.10** | 0.052041 | 1.92× |
 | 10,000,000 | 57,000 | **0.20** | 0.104082 | 1.92× |
 
-_Measured on production 2026-12-23 at deployed commit `3cc841b9df74` (two independent
-runs, two hosts, identical atomic amounts); re-measure after any pricing change._
+_Quoted USDC amounts measured on production 2026-12-23 at deployed commit `3cc841b9df74`
+(two independent runs, two hosts, identical atomic amounts). The PS010 sats column and
+the pin-cost/ratio columns reflect the flat 4,000-sat minimum payment (psffpp 1.6.0);
+the quoted USDC column is unchanged. Re-measure after any pricing change._
 
 **What you pay vs what the pin costs (disclosed, not discovered):** **we charge about
-twice what the pin costs, at every size. Under one cent the minimum applies, so small
-files pay ~10× the pin cost — that's the price of a call, not of the bytes.** At today's
-BCH rate the pin is about half of what you pay; if BCH roughly doubles, the pin alone
-is the whole price and the cost floor starts lifting the quote. (The pin is the PS010
+1.92× what the pin costs at and above ~0.7 MB, and ~1.37× on small files where the
+$0.01 USDC minimum applies.** The PS010 BCH fee is a flat 4,000-sat minimum payment
+for every file below 701,754 bytes, so a small pin costs ~$0.0073 at $182.6/BCH and
+the $0.01 minimum is ~1.37× that — the price of a call, not of the bytes. At today's
+BCH rate the pin is about half of what you pay on larger files; small-file quotes
+start lifting above the $0.01 minimum once the 4,000-sat cost cover (× 1.1 buffer)
+reaches $0.01, i.e. at BCH ≈ $227 (4,000 sats / 1.1), while larger quotes stay under
+the $0.02/MB meter until BCH ≈ $319. (The pin is the PS010
 `requiredSatsBCH` fee; the cost floor is the USDC equivalent of the PS010 sats × 1.1
 spot buffer, applied automatically.) Exact integer arithmetic:
 `usdcPerMbAtomic = round(X402_USDC_PER_MB × 1e6)`;
@@ -100,8 +109,12 @@ There is **no pricing cliff** — the charge is continuous in bytes. BCH/USD mov
 matter if the PS010 cost cover rises above the $0.02/MB meter (at spot ≈ $182.6 it
 does not).
 
-**At exactly half a megabyte (500,000 B) the meter and the 0.01 USDC minimum coincide
-(10,000 atomic) — neither binds.** First size where the meter actually binds: 500,001 B.
+**At exactly half a megabyte (500,000 B) the USDC meter and the 0.01 USDC minimum
+coincide (10,000 atomic) — neither binds.** First size where the USDC meter actually
+binds: 500,001 B. On the BCH side the quote is a flat 4,000 sats for every size below
+701,754 B and meters at 5,700 sats/MB above it; the USDC quote does not change when
+the floor engages because the 4,000-sat cost cover (~$0.008 at $182.6) is still below
+the $0.01 minimum.
 
 **The empty-body probe returns the minimum charge.** `POST /ipfs/generatePinClaim`
 with `{}` has no CID/size to price, so it answers 402 with the floor quote — **0.01

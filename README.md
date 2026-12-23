@@ -19,7 +19,7 @@ This code base is forked from [ipfs-service-provider](https://github.com/Permiss
 Optional Features:
 
 - Setting the `enableBchPayments` flag in the config will turn on BCH payments. This will:
-  - Open the `POST /ipfs/getBchCost` and `POST /ipfs/getPaymentAddr` endpoints, which quote the cost of a pin: the BCH payout address and the amount in satoshis, including the 100 KB minimum charge.
+  - Open the `POST /ipfs/getBchCost` and `POST /ipfs/getPaymentAddr` endpoints, which quote the cost of a pin: the BCH payout address and the amount in satoshis, including the flat 4,000-sat minimum payment.
   - Open the `POST /ipfs/createPinClaim` endpoint, which publishes a Pin Claim for a payment txid that pays the payout address.
   - Require the `PIN_SERVICE_URL` environment variable. The [pin-service](https://github.com/Permissionless-Software-Foundation/ipfs-file-pin-service) is the only source of the payout address and the sats/MB rate; if it can not be reached, the quote fails closed.
 
