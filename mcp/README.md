@@ -112,11 +112,11 @@ mode (the 409 unstaged case, the post-payment recovery path, the one-year term).
 ## Two stages: claim, then download
 
 `claim-status: settled` only means the **claim transaction is on-chain**. The pin service
-then **downloads the bytes** in a second stage — a failed download backs off ~10 minutes
-before the next attempt. On a real run (2026-12-23, 39 B, `bafkreidqtblk…`) `settled` was at
-20:46:12Z and `dataPinned: true` at 21:04:53Z — 18 minutes apart — and while the download was
-pending the gateway hung (0 bytes) rather than returning 404. `pin_status` surfaces that
-second stage in `availability`:
+then **downloads the bytes** in a second stage. The clean path is typically a few minutes
+(2026-12-23, 39 B: `dataPinned: true` ~4 min after upload, `downloadTries: 0`); if the first
+download fails, add a ~10-minute backoff (the same day another 39 B pin took 18 minutes from
+`settled` to `dataPinned`, `downloadTries: 1`). `pin_status` surfaces that second stage in
+`availability`:
 
 ```json
 "availability": { "data_pinned": false, "valid_claim": true, "download_tries": 1,
@@ -141,7 +141,10 @@ upload publishes the bytes irreversibly, so a missing key now fails with
 - **Fetch for availability** — `GET /ipfs/download/<cid>` on the consumer instance (`PSFFPP_RETRIEVAL_BASE_URL`) or any IPFS gateway returns the bytes, or it doesn't.
 - **sha256 for integrity** — hash what you fetched against what you uploaded.
 
-A receipt is not proof of availability, and a fetch is not proof of a pin.
+A receipt is not proof of availability, and a fetch is not proof of a pin — and a hang is
+not proof of absence: the staging node can serve the bytes before a pin exists, and the
+same endpoint can hang (0 bytes) after a claim has settled. Only `data_pinned: true` in the
+pin record proves the pin; a fetch proves retrievability from that endpoint, not durability.
 
 ## Tests
 
