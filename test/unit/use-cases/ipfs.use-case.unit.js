@@ -1443,8 +1443,8 @@ describe('#ipfs-use-case', () => {
       }
     }
 
-    // 1 MB at 2000 sats/MB and $500/BCH with a 1.1 buffer = $0.011 (11000 atomic).
-    const REQUIRED_1MB_ATOMIC = '11000'
+    // 1 MB at $0.02/MB = $0.02 (20000 atomic), above the $0.011 PS010 sats cover.
+    const REQUIRED_1MB_ATOMIC = '20000'
 
     beforeEach(() => {
       origX402 = { ...uut.config.x402 }
@@ -1598,7 +1598,7 @@ describe('#ipfs-use-case', () => {
       assert.equal(result.claimTxid, 'fake-claim-txid')
       assert.equal(result.x402.payer, PAYER)
       assert.equal(result.x402.amountAtomic, REQUIRED_1MB_ATOMIC)
-      assert.equal(result.x402.amountUsdc, 0.011)
+      assert.equal(result.x402.amountUsdc, 0.02)
 
       // The stager funded the PS010 quote itself (2000 sats for 1 MB).
       assert.isTrue(sendStub.calledOnce)
@@ -1759,8 +1759,9 @@ describe('#ipfs-use-case', () => {
       }
     })
 
-    it('should require the x402 amount to cover the size-based quote (min 1 MB unit)', async () => {
-      // 10 bytes -> billed as 1 MB at 2000 sats/MB = $0.011 (11000 atomic).
+    it('should require the x402 amount to cover the min charge for tiny files', async () => {
+      // 10 bytes -> min charge floor is $0.01 (10000 atomic); PS010 sats cover
+      // (546 sats at $500/BCH x1.1) is also below $0.01.
       uut.stat.resolves({ cid: CID, fileSize: 10 })
       sandbox.stub(uut.adapters.wallet.bchWallet, 'send').resolves(BCH_FUNDING_TXID)
       sandbox.stub(uut, 'createPinClaim').resolves({ claimTxid: 'fake-claim-txid' })
@@ -1769,7 +1770,7 @@ describe('#ipfs-use-case', () => {
         await uut.generatePinClaim({
           cid: CID,
           filename: 'test.txt',
-          x402Payment: makePayment('10999')
+          x402Payment: makePayment('9999')
         })
 
         assert.fail('Unexpected code path')
@@ -1781,10 +1782,10 @@ describe('#ipfs-use-case', () => {
       const result = await uut.generatePinClaim({
         cid: CID,
         filename: 'test.txt',
-        x402Payment: makePayment('11000')
+        x402Payment: makePayment('10000')
       })
       assert.isTrue(result.success)
-      assert.equal(result.x402.requiredUsdc, 0.011)
+      assert.equal(result.x402.requiredUsdc, 0.01)
     })
 
     it('should floor the quote at the min-charge constant for tiny files', async () => {
@@ -1821,7 +1822,8 @@ describe('#ipfs-use-case', () => {
     })
 
     describe('quote authority for the replay window', () => {
-      // Fresh computation for 1 MB at 2000 sats/MB, $500/BCH, 1.1 buffer = 11000.
+      // Fresh computation for 1 MB: $0.02/MB meter = 20000 atomic
+      // (above the 11000 atomic PS010 sats cover).
       const OTHER_CID = 'bafybeiajaoslkqayf4neju6tjywgmnsobdho5kfoerh6e3ry2jj46x64ce'
 
       function stubPaidClaim () {
@@ -1835,7 +1837,7 @@ describe('#ipfs-use-case', () => {
         stubPaidClaim()
         const sendStub = uut.adapters.wallet.bchWallet.send
         // 402 quote was produced at a slightly lower price (10943 atomic);
-        // the handler's fresh computation is now 11000 atomic.
+        // the handler's fresh computation is now 20000 atomic.
         uut.quoteStore.record(CID, '10943')
 
         const result = await uut.generatePinClaim({

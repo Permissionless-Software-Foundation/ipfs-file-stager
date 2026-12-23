@@ -9,6 +9,14 @@
       priceRequestBytes(fileSizeBytes).usdcAtomic,
       usdcForSats(requiredSatsBCH({ fileSizeBytes, satsPerMb })).usdcAtomic
     )
+
+  Pricing policy (Chris decision 2026-12-23):
+    - BCH/PS010 core stays: the stager pays requiredSatsBCH(...) in sats.
+    - USDC = $0.02/MB pro-rated by bytes (usdcAtomic from priceRequestBytes),
+      with the $0.01 minimum charge already applied there.
+    - Floored at the PS010 cost cover (usdcForSats(requiredSatsBCH)), so USDC
+      never prices below the sats the stager actually spends on the BCH claim.
+      The max() below lets the cover win whenever it exceeds the $0.02/MB meter.
 */
 
 import PSFFPP from 'psffpp'
