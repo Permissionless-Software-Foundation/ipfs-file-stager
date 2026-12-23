@@ -8,7 +8,7 @@
 
   Pricing policy (Chris decision 2026-12-23):
     - BCH side stays true to PS010: requiredSatsBCH({ fileSizeBytes, satsPerMb })
-      pro-rates by bytes with the PS010 100 KB/dust floor.
+      pro-rates by bytes with the PS010 flat 4,000-sat minimum payment.
     - USDC side is a pro-rated USD-per-MB meter: (bytes / 1MB) * usdcPerMb
       (default $0.02/MB), rounded UP to 6-decimal atomic units, with the
       minChargeUsdc floor (default $0.01). No whole-MB cliff.
@@ -242,7 +242,7 @@ export class PricingProvider {
 
     const meteredSats = Math.ceil((fileSizeBytes * satsPerMb) / BYTES_PER_MB)
     const satsRequired = requiredSatsBCH({ fileSizeBytes, satsPerMb })
-    const dustFloorApplied = satsRequired > meteredSats
+    const minimumPaymentApplied = satsRequired > meteredSats
 
     const usdcPerMbRaw = Number(x402.usdcPerMb)
     const usdcPerMb = Number.isFinite(usdcPerMbRaw) && usdcPerMbRaw > 0 ? usdcPerMbRaw : 0.02
@@ -268,7 +268,10 @@ export class PricingProvider {
       satsPerMb,
       meteredSats,
       satsRequired,
-      dustFloorApplied,
+      minimumPaymentApplied,
+      // Deprecated alias kept for one release so existing local/test consumers
+      // do not break. Same value as minimumPaymentApplied (not in the 402 body).
+      dustFloorApplied: minimumPaymentApplied,
       usdcPerMb,
       minChargeUsdc,
       minChargeApplied,

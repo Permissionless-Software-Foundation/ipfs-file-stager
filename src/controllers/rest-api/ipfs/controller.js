@@ -311,7 +311,7 @@ class IpfsRESTControllerLib {
    * payout address and the sats/MB rate come from the pin-service. In Phase 1
    * there is a single payout address for the whole deployment, so this is a
    * quote: no payment address is generated and no payment record is stored.
-   * The amount already includes the locked 100 KB minimum charge.
+   * The amount already includes the flat 4,000-sat minimum payment.
    *
    * @apiParam {Number} sizeInMb Size of the file, in megabytes.
    *
@@ -609,7 +609,7 @@ class IpfsRESTControllerLib {
    * @apiGroup REST BCH
    * @apiDescription Quote the cost of pinning a file, in satoshis, using the
    * payout address and sats/MB rate served by the pin-service (PS010 v2.0.0
-   * §3 and §6). The 100 KB minimum charge is already included.
+   * §3 and §6). The flat 4,000-sat minimum payment is already included.
    *
    * @apiParam {Number} sizeInMb Size of the file, in megabytes.
    *

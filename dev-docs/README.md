@@ -15,8 +15,8 @@ Pins are paid for in BCH, not PSF tokens. The flow crosses three services:
    `POST /ipfs/getPaymentAddr` call `GET {PIN_SERVICE_URL}/ipfs/payment-address`,
    which returns `{ address, satsPerMb }`, then compute
    `satsRequired = requiredSatsBCH({ fileSizeBytes, satsPerMb })`. That helper
-   (from the `psffpp` library) already includes the locked 100 KB minimum
-   charge, so nothing here re-derives a floor.
+   (from the `psffpp` library) already applies the flat 4,000-sat minimum
+   payment, so nothing here re-derives a floor.
 2. The user's wallet sends `satsRequired` to `address`. The payment goes
    straight to the pin-service payout address. This app never sees the funds,
    never holds a per-payment WIF, and keeps no payment record in Mongo.

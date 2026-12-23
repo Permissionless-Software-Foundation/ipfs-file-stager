@@ -170,7 +170,9 @@ describe('#x402 402 quote prices from the CID real size', () => {
   })
 
   it('keeps using a declared sizeInMb as an optimisation (no stat call)', async () => {
-    const pricingProvider = makePricingProvider({ satsPerMb: 2000, usdPerBch: 500 })
+    // $200/BCH keeps the PS010 4,000-sat minimum cover (~$0.0088 at x1.1) below
+    // both the $0.01 min charge and the $0.02/MB meter at 1 MB.
+    const pricingProvider = makePricingProvider({ satsPerMb: 2000, usdPerBch: 200 })
     const expected = await pricingProvider.priceRequestBytes(1000000)
     const stat = sandbox.stub().resolves({ cid: CID, fileSize: BIG_FILE_BYTES })
 
@@ -185,7 +187,7 @@ describe('#x402 402 quote prices from the CID real size', () => {
 
     assert.isFalse(stat.called, 'declared size must win without a stat lookup')
     assert.equal(quote.amount, expected.usdcAtomic)
-    // 1 MB at $0.02/MB = 20000 atomic (PS010 cover is 11000 atomic).
+    // 1 MB at $0.02/MB = 20000 atomic (PS010 cover is ~8800 atomic).
     assert.equal(quote.amount, '20000')
   })
 
@@ -367,7 +369,9 @@ describe('#x402 402 quote prices from the CID real size', () => {
       get: async () => {
         spotCalls++
         // Every uncached fetch returns a different spot rate (simulates a tick).
-        return { data: { usd: 500 + (spotCalls - 1) } }
+        // $200/BCH keeps the PS010 4,000-sat minimum cover (~$0.0088) below the
+        // $0.01 min charge, so the $0.02/MB meter wins at 1 MB.
+        return { data: { usd: 200 + (spotCalls - 1) } }
       }
     }
     const sharedProvider = new PricingProvider({
@@ -385,6 +389,7 @@ describe('#x402 402 quote prices from the CID real size', () => {
       warn: () => {}
     })
     const quote = await priceFn(makeContext({ cid: CID, filename: 'one.bin' }))
+    // 1 MB at $0.02/MB = 20000 atomic (PS010 sats cover ~8800 atomic).
     assert.equal(quote.amount, '20000')
 
     const uut = new IpfsUseCases({ adapters, pricingProvider: sharedProvider, quoteStore })
