@@ -7,10 +7,14 @@
 
   Status lifecycle:
     verify  -> payment validated and reserved; BCH claim in progress
+    claim_pending -> BCH funding tx broadcast; USDC settles at 202 and the
+               background pin claim is still pending (payment consumed)
     settled -> pin claim created; payment consumed (audit trail links the USDC
                payment reference to the BCH funding txid and claim txid)
-    failed  -> attempt failed before consumption; the same reference may be
-               retried after operator intervention
+    failed  -> attempt failed. `failurePhase: 'fund'` (or legacy null) means the
+               failure happened before consumption and the same reference may be
+               retried; `failurePhase: 'claim'` means USDC already settled and
+               the payment stays consumed (never re-charged)
 */
 
 // Global npm libraries
@@ -21,7 +25,7 @@ const X402Settlement = new mongoose.Schema({
   nonce: { type: String, default: null },
   status: {
     type: String,
-    enum: ['verify', 'settled', 'failed'],
+    enum: ['verify', 'claim_pending', 'settled', 'failed'],
     default: 'verify',
     index: true
   },
@@ -45,6 +49,7 @@ const X402Settlement = new mongoose.Schema({
 
   attempts: { type: Number, default: 1 },
   lastError: { type: String, default: null },
+  failurePhase: { type: String, enum: ['fund', 'claim', null], default: null },
 
   events: [{
     status: String,
@@ -57,9 +62,12 @@ const X402Settlement = new mongoose.Schema({
   }],
 
   verifiedAt: { type: Date, default: null },
+  claimPendingAt: { type: Date, default: null },
   settledAt: { type: Date, default: null },
   failedAt: { type: Date, default: null },
   consumedAt: { type: Date, default: null }
 }, { timestamps: true })
+
+X402Settlement.index({ cid: 1, status: 1 })
 
 export default mongoose.model('x402Settlement', X402Settlement)

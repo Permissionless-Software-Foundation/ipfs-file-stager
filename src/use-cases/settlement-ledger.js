@@ -11,8 +11,11 @@
     payment payload is rejected (not double-counted). After a successful pin
     claim, `markSettled()` marks the record consumed and attaches the BCH
     funding txid + claim txid (audit trail: USDC-in -> BCH-out, W1 §4).
-    A failed attempt is recorded as `failed` and left unconsumed, so the same
-    payment reference can be retried after operator intervention.
+    A failed attempt before consumption (failurePhase 'fund' or legacy null) is
+    recorded as `failed` and left unconsumed, so the same payment reference can
+    be retried after operator intervention. A failure during the async pin claim
+    (`claim_pending` -> `failed`, failurePhase 'claim') keeps the payment
+    consumed: USDC already settled at the 202 and must never be re-charged.
 
   Retention:
     Records older than X402_LEDGER_RETENTION_DAYS (default 90) are pruned with a
@@ -60,6 +63,33 @@ function eventEntry (inObj = {}) {
   return event
 }
 
+// A failed record is reusable (payment reference may be charged again) only
+// when the failure happened before the payment was consumed. Claim-phase
+// failures keep consumed:true and must never be re-charged.
+function isReusableFailedRecord (record) {
+  if (!record) return false
+  return record.status === 'failed' &&
+    record.consumed !== true &&
+    record.failurePhase !== 'claim'
+}
+
+function timestampMs (value) {
+  if (!value) return 0
+  const ms = new Date(value).getTime()
+  return Number.isFinite(ms) ? ms : 0
+}
+
+// Recency score for picking the newest funded record for a CID.
+function claimRecordScore (record) {
+  return Math.max(
+    timestampMs(record.claimPendingAt),
+    timestampMs(record.settledAt),
+    timestampMs(record.failedAt),
+    timestampMs(record.updatedAt),
+    timestampMs(record.createdAt)
+  )
+}
+
 export class SettlementLedger {
   constructor (localConfig = {}) {
     this.adapters = localConfig.adapters
@@ -72,7 +102,10 @@ export class SettlementLedger {
     this.checkPayment = this.checkPayment.bind(this)
     this.getRecord = this.getRecord.bind(this)
     this.findByCid = this.findByCid.bind(this)
+    this.findClaimByCid = this.findClaimByCid.bind(this)
+    this.markClaimPending = this.markClaimPending.bind(this)
     this.markSettled = this.markSettled.bind(this)
+    this.markClaimFailed = this.markClaimFailed.bind(this)
     this.markFailed = this.markFailed.bind(this)
     this.listRecords = this.listRecords.bind(this)
     this.prune = this.prune.bind(this)
@@ -141,9 +174,11 @@ export class SettlementLedger {
       lastError: stringOrNull(inObj.lastError),
       events: inObj.events || [],
       verifiedAt: inObj.verifiedAt || (inObj.status === 'verify' || !inObj.status ? now : null),
+      claimPendingAt: inObj.claimPendingAt || (inObj.status === 'claim_pending' ? now : null),
       settledAt: inObj.settledAt || (inObj.status === 'settled' ? now : null),
       failedAt: inObj.failedAt || (inObj.status === 'failed' ? now : null),
-      consumedAt: inObj.consumedAt || (inObj.consumed ? now : null)
+      consumedAt: inObj.consumedAt || (inObj.consumed ? now : null),
+      failurePhase: stringOrNull(inObj.failurePhase)
     }
   }
 
@@ -168,6 +203,33 @@ export class SettlementLedger {
     return model.find(query)
   }
 
+  // Newest funded (has a paymentTxid) record for a CID, across all funded
+  // statuses. Used by the claim-status endpoint and recovery-adjacent lookups.
+  async findClaimByCid (cid) {
+    const model = this._requireModel()
+    if (!cid || typeof cid !== 'string') return null
+
+    const records = await model.find({
+      cid,
+      status: { $in: ['verify', 'claim_pending', 'settled', 'failed'] }
+    })
+
+    const funded = (records || []).filter(rec => rec && rec.paymentTxid)
+    if (!funded.length) return null
+
+    let newest = funded[0]
+    let newestScore = claimRecordScore(newest)
+    for (let i = 1; i < funded.length; i++) {
+      const score = claimRecordScore(funded[i])
+      if (score > newestScore) {
+        newest = funded[i]
+        newestScore = score
+      }
+    }
+
+    return newest
+  }
+
   // Pure check (no write): is this payment reference reusable?
   async checkPayment (inObj = {}) {
     const ref = this._resolveReference(inObj)
@@ -186,7 +248,7 @@ export class SettlementLedger {
       return { allowed: true, replay: false, reference: ref, record: null, reason: null }
     }
 
-    const reusable = record.status === 'failed'
+    const reusable = isReusableFailedRecord(record)
     return {
       allowed: reusable,
       replay: !reusable,
@@ -212,7 +274,7 @@ export class SettlementLedger {
     const existing = await model.findOne({ reference: ref })
 
     if (existing) {
-      if (existing.status === 'failed') {
+      if (isReusableFailedRecord(existing)) {
         const attempts = Number(existing.attempts || 1) + 1
         const facilitator = stringOrNull(inObj.facilitator) || stringOrNull(existing.facilitator)
         const update = {
@@ -283,6 +345,69 @@ export class SettlementLedger {
     }
   }
 
+  // Transition verify -> claim_pending: the BCH funding tx is broadcast and
+  // the handler will return 202, so USDC settles. Mark the payment consumed
+  // and durably record the pending claim before returning to the caller.
+  // A record already in claim_pending is an idempotent no-op.
+  async markClaimPending (inObj = {}) {
+    const model = this._requireModel()
+    const ref = this._resolveReference(inObj)
+    if (!ref) {
+      throw new Error('Cannot record pending x402 claim: no payment reference/nonce.')
+    }
+
+    const now = new Date(this.nowFn())
+    const existing = await model.findOne({ reference: ref })
+
+    if (existing) {
+      if (existing.status === 'claim_pending') return existing
+
+      const facilitator = stringOrNull(inObj.facilitator) || stringOrNull(existing.facilitator)
+      const paymentTxid = stringOrNull(inObj.paymentTxid) || existing.paymentTxid || null
+      const update = {
+        $set: {
+          status: 'claim_pending',
+          consumed: true,
+          consumedAt: existing.consumedAt || now,
+          facilitator,
+          paymentTxid,
+          claimPendingAt: now,
+          cid: stringOrNull(inObj.cid) || existing.cid || null,
+          filename: stringOrNull(inObj.filename) || existing.filename || null,
+          lastError: null
+        },
+        $push: {
+          events: eventEntry({
+            status: 'claim_pending',
+            timestamp: now,
+            facilitator,
+            paymentTxid
+          })
+        }
+      }
+
+      const updated = await model.findOneAndUpdate({ reference: ref }, update, { new: true })
+      return updated || existing
+    }
+
+    const data = this._buildRecordData({
+      ...inObj,
+      reference: ref,
+      status: 'claim_pending',
+      consumed: true,
+      now,
+      claimPendingAt: now,
+      consumedAt: now,
+      events: [eventEntry({
+        status: 'claim_pending',
+        timestamp: now,
+        facilitator: inObj.facilitator,
+        paymentTxid: inObj.paymentTxid
+      })]
+    })
+    return model.create(data)
+  }
+
   // Mark the payment consumed and link USDC-in -> BCH-out.
   async markSettled (inObj = {}) {
     const model = this._requireModel()
@@ -338,6 +463,71 @@ export class SettlementLedger {
           facilitator,
           paymentTxid,
           claimTxid
+        })
+      }
+    }
+
+    const updated = await model.findOneAndUpdate({ reference: ref }, update, { new: true })
+    return updated || existing
+  }
+
+  // Transition claim_pending -> failed after the async claim exhausted its
+  // retries. The payment stays consumed (USDC already settled at the 202), so
+  // the reference is never re-charged. paymentTxid and claimPendingAt are
+  // preserved so an operator can re-run the claim with the same funding txid.
+  async markClaimFailed (inObj = {}) {
+    const model = this._requireModel()
+    const ref = this._resolveReference(inObj)
+    if (!ref) {
+      throw new Error('Cannot record pending x402 claim failure: no payment reference/nonce.')
+    }
+
+    const now = new Date(this.nowFn())
+    const existing = await model.findOne({ reference: ref })
+    const error = errorMessage(inObj.error ?? inObj.lastError ?? 'unknown error')
+
+    if (!existing) {
+      const data = this._buildRecordData({
+        ...inObj,
+        reference: ref,
+        status: 'failed',
+        consumed: true,
+        now,
+        failedAt: now,
+        consumedAt: now,
+        lastError: error,
+        failurePhase: 'claim',
+        events: [eventEntry({
+          status: 'failed',
+          timestamp: now,
+          facilitator: inObj.facilitator,
+          error,
+          paymentTxid: inObj.paymentTxid
+        })]
+      })
+      return model.create(data)
+    }
+
+    const facilitator = stringOrNull(inObj.facilitator) || stringOrNull(existing.facilitator)
+    const paymentTxid = stringOrNull(inObj.paymentTxid) || existing.paymentTxid || null
+    const update = {
+      $set: {
+        status: 'failed',
+        consumed: true,
+        consumedAt: existing.consumedAt || now,
+        failedAt: now,
+        lastError: error,
+        failurePhase: 'claim',
+        facilitator,
+        paymentTxid
+      },
+      $push: {
+        events: eventEntry({
+          status: 'failed',
+          timestamp: now,
+          facilitator,
+          error,
+          paymentTxid
         })
       }
     }

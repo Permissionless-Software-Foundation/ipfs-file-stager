@@ -152,7 +152,7 @@ const localdb = {
         ...data,
         events: (data.events || []).map(e => ({ ...e })),
         createdAt: data.createdAt || now,
-        updatedAt: now
+        updatedAt: data.updatedAt || now
       }
       this.records.set(ref, rec)
       return this._clone(rec)
@@ -188,7 +188,13 @@ const localdb = {
     static async find (query = {}) {
       const out = []
       for (const rec of this.records.values()) {
-        if (query.status && rec.status !== query.status) continue
+        if (query.status) {
+          if (query.status.$in) {
+            if (!query.status.$in.includes(rec.status)) continue
+          } else if (rec.status !== query.status) {
+            continue
+          }
+        }
         if (query.cid && rec.cid !== query.cid) continue
         out.push(this._clone(rec))
       }
