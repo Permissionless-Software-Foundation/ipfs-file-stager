@@ -19,6 +19,12 @@
  *   X402_PRIVATE_KEY       alternatively, the key itself (env)
  *   X402_MAX_ATOMIC        refuse to pay more than this (default 20000 = $0.02)
  *   X402_NETWORK           default eip155:8453 (Base mainnet)
+ *   PSFFPP_UPLOAD_TIMEOUT_MS        default 60000
+ *   PSFFPP_QUOTE_TIMEOUT_MS         default 30000
+ *   PSFFPP_PAY_TIMEOUT_MS           default 120000 (paid POST; cold calls can take ~1 min)
+ *   PSFFPP_CLAIM_STATUS_TIMEOUT_MS  default 15000
+ *   PSFFPP_PIN_STATUS_TIMEOUT_MS    default 15000 (optional pin-status lookup)
+ *   PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS  default 3 (consecutive lookup errors before 'unknown')
  *
  * The server never prints the key and never pays above the cap. Files are
  * PUBLIC the moment upload returns a CID — payment buys pinning, not
@@ -41,6 +47,30 @@ const NETWORK = process.env.X402_NETWORK || 'eip155:8453'
 const MAX_ATOMIC = BigInt(process.env.X402_MAX_ATOMIC || '20000')
 const POLL_MS = Number(process.env.PSFFPP_POLL_MS || 2000)
 const POLL_TRIES = Number(process.env.PSFFPP_POLL_TRIES || 90)
+const UPLOAD_TIMEOUT_MS = Number(process.env.PSFFPP_UPLOAD_TIMEOUT_MS || 60000)
+const QUOTE_TIMEOUT_MS = Number(process.env.PSFFPP_QUOTE_TIMEOUT_MS || 30000)
+const PAY_TIMEOUT_MS = Number(process.env.PSFFPP_PAY_TIMEOUT_MS || 120000)
+const CLAIM_STATUS_TIMEOUT_MS = Number(process.env.PSFFPP_CLAIM_STATUS_TIMEOUT_MS || 15000)
+const PIN_STATUS_TIMEOUT_MS = Number(process.env.PSFFPP_PIN_STATUS_TIMEOUT_MS || 15000)
+const CLAIM_MAX_CONSECUTIVE_ERRORS = Number(process.env.PSFFPP_CLAIM_MAX_CONSECUTIVE_ERRORS || 3)
+
+function pollWindowLabel () {
+  const seconds = Math.round((POLL_TRIES * POLL_MS) / 1000)
+  return seconds >= 60 ? `${Math.round(seconds / 60)} minutes` : `${seconds} seconds`
+}
+
+// fetch with an explicit deadline: undici defaults to 300 s, which would let a wedged
+// upstream (e.g. the helia addFile hang) stall a tool call for minutes.
+async function fetchWithTimeout (url, opts, ms, label) {
+  try {
+    return await fetch(url, { ...opts, signal: AbortSignal.timeout(ms) })
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      throw new Error(`${label} timed out after ${ms} ms`)
+    }
+    throw e
+  }
+}
 
 // ── wallet ──────────────────────────────────────────────────────────────────
 let _payer = null
@@ -63,7 +93,7 @@ async function payer () {
 async function upload (bytes, filename) {
   const form = new FormData()
   form.append('file', new Blob([bytes], { type: 'application/octet-stream' }), filename)
-  const res = await fetch(`${BASE_URL}/ipfs/upload`, { method: 'POST', body: form })
+  const res = await fetchWithTimeout(`${BASE_URL}/ipfs/upload`, { method: 'POST', body: form }, UPLOAD_TIMEOUT_MS, 'upload')
   const text = await res.text()
   let json = null
   try { json = JSON.parse(text) } catch { /* non-JSON */ }
@@ -75,11 +105,11 @@ async function upload (bytes, filename) {
 
 async function quote (cid, filename, sizeInMb) {
   const body = JSON.stringify(sizeInMb ? { cid, filename, sizeInMb } : { cid, filename })
-  const res = await fetch(`${BASE_URL}/ipfs/generatePinClaim`, {
+  const res = await fetchWithTimeout(`${BASE_URL}/ipfs/generatePinClaim`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body
-  })
+  }, QUOTE_TIMEOUT_MS, 'quote')
   const text = await res.text()
   const header = res.headers.get('payment-required')
 
@@ -102,11 +132,11 @@ async function payAndClaim (cid, filename, required) {
   const payment = await http.createPaymentPayload({ ...required, accepts: [accept] })
   const headers = http.encodePaymentSignatureHeader(payment)
 
-  const res = await fetch(`${BASE_URL}/ipfs/generatePinClaim`, {
+  const res = await fetchWithTimeout(`${BASE_URL}/ipfs/generatePinClaim`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify({ cid, filename })
-  })
+  }, PAY_TIMEOUT_MS, 'paid request')
   const text = await res.text()
   let json = null
   try { json = JSON.parse(text) } catch { /* non-JSON */ }
@@ -124,19 +154,34 @@ async function payAndClaim (cid, filename, required) {
 }
 
 async function claimStatus (cid) {
-  const res = await fetch(`${BASE_URL}/ipfs/claim-status/${encodeURIComponent(cid)}`)
+  const res = await fetchWithTimeout(`${BASE_URL}/ipfs/claim-status/${encodeURIComponent(cid)}`, {}, CLAIM_STATUS_TIMEOUT_MS, 'claim-status lookup')
   if (res.status === 404) return { status: 'not_found' }
   const text = await res.text()
   try { return JSON.parse(text) } catch { return { status: 'unparsed', body: text.slice(0, 300) } }
 }
 
 async function waitForClaim (cid) {
+  // A claim-status error is ignorance, not failure: keep polling through a flaky minute
+  // and only give up after several consecutive lookup errors.
+  let consecutiveErrors = 0
   for (let i = 0; i < POLL_TRIES; i++) {
-    const state = await claimStatus(cid)
-    if (state.status && state.status !== 'not_found' && state.status !== 'pending') return state
+    try {
+      const state = await claimStatus(cid)
+      consecutiveErrors = 0
+      if (state.status && state.status !== 'not_found' && state.status !== 'pending') return state
+    } catch (e) {
+      consecutiveErrors++
+      if (consecutiveErrors >= CLAIM_MAX_CONSECUTIVE_ERRORS) {
+        return { status: 'unknown', error: `${consecutiveErrors} consecutive claim-status calls failed (last: ${e.message})` }
+      }
+    }
     await new Promise(resolve => setTimeout(resolve, POLL_MS))
   }
-  return await claimStatus(cid)
+  try {
+    return await claimStatus(cid)
+  } catch (e) {
+    return { status: 'unknown', error: `claim-status lookup failed (${e.message})` }
+  }
 }
 
 // ── tools ──────────────────────────────────────────────────────────────────
@@ -209,9 +254,9 @@ server.tool(
 
     let claimPendingReason
     if (claim.status === 'pending') {
-      claimPendingReason = 'claim broadcast, not yet mined (BCH blocks average ~10 minutes)'
+      claimPendingReason = `claim broadcast, not yet mined (BCH blocks average ~10 minutes; a 30–40 minute gap happens) — this tool polls for about ${pollWindowLabel()} (PSFFPP_POLL_TRIES × PSFFPP_POLL_MS) and then returns the last state it saw; call pin_status to keep checking`
     } else if (claim.status === 'unknown') {
-      claimPendingReason = `the payment was accepted but the claim-status lookup failed (${claim.error}) — call pin_status for this CID; do not pin again`
+      claimPendingReason = `${claim.error} — the claim may still be pending; re-check with pin_status; do not pin again`
     } else if (paid.body?.claimPending && claim.status === 'not_found') {
       claimPendingReason = 'the payment was accepted (202) but the ledger has no record yet — re-check with pin_status in a minute'
     }
@@ -245,7 +290,7 @@ server.tool(
     let pin = null
     if (process.env.PSFFPP_PIN_SERVICE_URL) {
       try {
-        const res = await fetch(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`)
+        const res = await fetchWithTimeout(`${process.env.PSFFPP_PIN_SERVICE_URL.replace(/\/$/, '')}/ipfs/pin-status/${cid}`, {}, PIN_STATUS_TIMEOUT_MS, 'pin-status lookup')
         pin = res.ok ? await res.json() : { http_status: res.status }
       } catch (e) { pin = { error: String(e.message || e) } }
     }

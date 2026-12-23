@@ -23,6 +23,9 @@ asking us.
 - **Network:** `eip155:8453` (Base mainnet), asset = native USDC, scheme `exact`
   — **use `accepts[0].asset` verbatim** (compare case-insensitively).
 - **Max file size:** 100 MB · **Quote validity (`maxTimeoutSeconds`):** 600 s
+- **Latency (measured 2026-12-23):** quote responds in **~4 s warm, ~9 s cold** (first
+  request after an instance restart); a small upload returns in **< 1 s**; the paid 202
+  can take tens of seconds on a cold instance while the BCH funding tx broadcasts.
 - **`filename`** is required (non-empty string, not validated beyond presence) — it is
   **written into the pin-claim transaction on BCH and is permanently public**. Use a
   neutral label or the content hash — never an internal path or a client name.
@@ -123,10 +126,14 @@ USDC (10000 atomic)** under this pricing. Always read the 402 for *your* request
      in the background. Poll `GET /ipfs/claim-status/<cid>` until `status` is
      `settled` (typically ~10–60 s) and read `claimTxid`. **`settled` means the
      claim transaction has been broadcast (accepted by the network) — it may still be
-     unconfirmed when you read it; BCH blocks average ~10 minutes — and it does not
+     unconfirmed when you read it — and it does not
      mean the bytes are pinned.** Check an explorer or `txData` for confirmations,
      and confirm availability with the fetch below (and `dataPinned` in pin-status)
-     — see the three-check section.
+     — see the three-check section. BCH blocks average 10 minutes, but a block can
+     run long — on 2026-12-23 two independent claims both confirmed in the same block
+     after a 37-minute gap, ~33 minutes after broadcast. If a claim stays `pending`
+     for 30–40 minutes, that is usually the chain, not your fee; keep polling
+     `pin_status` rather than re-pinning.
 4. **Verify the receipt** — see the worked example below.
 
 ### Which chain is which (don't mix them up)
@@ -219,6 +226,9 @@ receipt proves the **claim and its term**. Three separate checks:
   charge.** Check `GET /ipfs/claim-status/<cid>` first, then the payer balance, before
   retrying. (Observed 12-22: 504s at 132 s while the payment side had already moved.)
   A replay-rejection 402 means a *prior* payment for that reference exists.
+  Once the signature is sent, a fast 502 and a timeout are indistinguishable from the
+  client — either can hide a settlement at the facilitator. Treat both as "state
+  unknown": check `claim-status`, never re-pin blindly.
 - **409 `CID_NOT_STAGED` means: upload first.** The service quotes the bytes it
   actually holds. Body: `{ success: false, status: 409, code: "CID_NOT_STAGED",
   message: "CID … is not staged (size unknown) — POST /ipfs/upload first, then request
