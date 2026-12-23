@@ -913,7 +913,8 @@ class IpfsUseCases {
 
   // Flag gate for the async paid-pin-claim flow. Env is read per call (so a
   // restart-only flip is enough and tests can toggle it); falls back to
-  // config.x402.asyncClaimEnabled. Default off.
+  // config.x402.asyncClaimEnabled. Default on: set X402_ASYNC_CLAIM=false to
+  // restore the sync path.
   _isAsyncClaimEnabled () {
     const raw = process.env.X402_ASYNC_CLAIM
     if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
@@ -921,7 +922,7 @@ class IpfsUseCases {
       if (['false', '0', 'no', 'off'].includes(normalized)) return false
       if (['true', '1', 'yes', 'on'].includes(normalized)) return true
     }
-    return Boolean(this.config?.x402?.asyncClaimEnabled)
+    return Boolean(this.config?.x402?.asyncClaimEnabled ?? true)
   }
 
   // Lazily create the background claim runner when one was not injected (unit

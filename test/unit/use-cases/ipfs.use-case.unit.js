@@ -1448,8 +1448,10 @@ describe('#ipfs-use-case', () => {
 
     beforeEach(() => {
       origX402 = { ...uut.config.x402 }
+      delete process.env.X402_ASYNC_CLAIM
       uut.config.x402 = {
         ...origX402,
+        asyncClaimEnabled: false,
         usdcPayToAddress: PAY_TO,
         spotBuffer: 1.1,
         minChargeUsdc: 0.01
