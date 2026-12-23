@@ -148,6 +148,9 @@ class IpfsUseCases {
     this.quoteStore = localConfig.quoteStore || defaultQuoteStore
     // Injectable for tests; real retries use wall-clock delays.
     this.sleep = localConfig.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms)))
+    // Background claim runner for the async paid-pin-claim flow, injected by
+    // UseCases (index.js). Null when IpfsUseCases is constructed directly.
+    this.claimRunner = localConfig.claimRunner || null
 
     // State
     this.cids = []

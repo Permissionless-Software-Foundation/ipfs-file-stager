@@ -9,6 +9,7 @@ import UserUseCases from './user.js'
 import IpfsUseCases from './ipfs-use-cases.js'
 import { UsageUseCases } from './usage-use-cases.js'
 import { SettlementLedger } from './settlement-ledger.js'
+import { X402ClaimRunner } from './x402-claim-runner.js'
 
 class UseCases {
   constructor (localConfig = {}) {
@@ -30,6 +31,17 @@ class UseCases {
     })
 
     this.ipfs = new IpfsUseCases({ ...localConfig, settlementLedger: this.settlementLedger })
+
+    // In-process background runner for the x402 async paid-pin-claim flow
+    // (fund sync, claim async). Inert until a job is enqueued: with no
+    // claim_pending ledger records, boot recovery is a no-op.
+    this.x402ClaimRunner = localConfig.claimRunner || new X402ClaimRunner({
+      ipfsUseCases: this.ipfs,
+      settlementLedger: this.settlementLedger,
+      config: localConfig.config
+    })
+    this.ipfs.claimRunner = this.x402ClaimRunner
+
     this.usage = new UsageUseCases(localConfig)
   }
 
@@ -40,6 +52,14 @@ class UseCases {
 
     // Lazily prune expired x402 settlement ledger records (never throws).
     await this.settlementLedger.pruneIfDue()
+
+    // Resume or fail claim_pending ledger records left over from a previous
+    // process (crash/restart recovery). Never blocks startup on error.
+    try {
+      await this.x402ClaimRunner.recoverPending()
+    } catch (err) {
+      console.error('[x402] claim runner boot recovery failed: ', err.message || err)
+    }
 
     console.log('Async Use Cases have been started.')
 
