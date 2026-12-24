@@ -412,6 +412,55 @@ describe('#ipfs-use-case', () => {
       assert.equal(result.satsPerMb, 2000)
     })
 
+    it('should pass the configured quote timeout to axios.get', async () => {
+      uut.config.pinServiceUrl = 'https://pin.example.com'
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+        data: { address: PAYOUT_ADDRESS, satsPerMb: 2000 }
+      })
+
+      await uut._getPinServiceQuote()
+
+      assert.isTrue(getStub.calledOnce)
+      assert.equal(
+        getStub.firstCall.args[0],
+        'https://pin.example.com/ipfs/payment-address'
+      )
+      assert.deepEqual(getStub.firstCall.args[1], { timeout: 10000 })
+    })
+
+    it('should use the configured pinServiceQuoteTimeoutMs value', async () => {
+      const savedTimeout = uut.config.pinServiceQuoteTimeoutMs
+      uut.config.pinServiceQuoteTimeoutMs = 2500
+      uut.config.pinServiceUrl = 'https://pin.example.com'
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+        data: { address: PAYOUT_ADDRESS, satsPerMb: 2000 }
+      })
+
+      try {
+        await uut._getPinServiceQuote()
+      } finally {
+        uut.config.pinServiceQuoteTimeoutMs = savedTimeout
+      }
+
+      assert.deepEqual(getStub.firstCall.args[1], { timeout: 2500 })
+    })
+
+    it('should fail fast with the URL and timeout message on an axios timeout', async () => {
+      uut.config.pinServiceUrl = 'https://pin.example.com'
+      const timeoutErr = new Error('timeout of 10000ms exceeded')
+      timeoutErr.code = 'ECONNABORTED'
+      sandbox.stub(uut.axios, 'get').rejects(timeoutErr)
+
+      try {
+        await uut._getPinServiceQuote()
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'Failed to get a pin price from https://pin.example.com/ipfs/payment-address')
+        assert.include(err.message, 'timeout')
+      }
+    })
+
     it('should fail closed if the pin-service URL is not configured', async () => {
       try {
         uut.config.pinServiceUrl = ''

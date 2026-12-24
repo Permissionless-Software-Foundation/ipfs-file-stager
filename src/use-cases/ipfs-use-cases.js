@@ -64,6 +64,13 @@ const TRANSIENT_UTXO_ERROR = /UTXO list is empty|UTXO fetch failed/i
 // forever.
 const UTXO_FETCH_TIMEOUT_MS = 15000
 
+// Bounded timeout for the pin-service payment-address quote. A slow or
+// cold-starting pin-service must fail fast ("Failed to get a pin price from
+// ...") rather than stall the request until the client timeout. Overridable
+// via PIN_SERVICE_QUOTE_TIMEOUT_MS / config.pinServiceQuoteTimeoutMs, which is
+// shared with PricingProvider.
+const DEFAULT_PIN_SERVICE_QUOTE_TIMEOUT_MS = 10000
+
 // Short-lived cache for a NON-EMPTY UTXO snapshot per address. A claim only
 // needs one snapshot, so repeated fetches within the window (e.g. a retry)
 // reuse it instead of paying another ~4s consumer-api round trip. Empty lists
@@ -112,6 +119,7 @@ class IpfsUseCases {
     this._pendingClaimTimestampMs = this._pendingClaimTimestampMs.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
     this._getPinServiceQuote = this._getPinServiceQuote.bind(this)
+    this._pinServiceQuoteTimeoutMs = this._pinServiceQuoteTimeoutMs.bind(this)
     this._getPaymentTx = this._getPaymentTx.bind(this)
     this._reusePaymentTxidIfOnChain = this._reusePaymentTxidIfOnChain.bind(this)
     this._satsPaidToAddress = this._satsPaidToAddress.bind(this)
@@ -441,6 +449,14 @@ class IpfsUseCases {
     return true
   }
 
+  // Timeout (ms) for the pin-service payment-address quote. Shared knob with
+  // PricingProvider via config.pinServiceQuoteTimeoutMs
+  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 10s).
+  _pinServiceQuoteTimeoutMs () {
+    const raw = Number(this.config?.pinServiceQuoteTimeoutMs)
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_PIN_SERVICE_QUOTE_TIMEOUT_MS
+  }
+
   // Fetch the Phase-1 payment quote from the pin-service (PS010 v2.0.0 §6,
   // step 1): GET {pinServiceUrl}/ipfs/payment-address → { address, satsPerMb }.
   //
@@ -453,10 +469,11 @@ class IpfsUseCases {
     }
 
     const url = `${this.config.pinServiceUrl}/ipfs/payment-address`
+    const timeout = this._pinServiceQuoteTimeoutMs()
 
     let response
     try {
-      response = await this.axios.get(url)
+      response = await this.axios.get(url, { timeout })
     } catch (err) {
       throw new Error(`Failed to get a pin price from ${url}: ${err.message}`)
     }

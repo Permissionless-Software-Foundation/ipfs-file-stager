@@ -50,7 +50,34 @@ describe('#PricingProvider', () => {
       const rate = await uut.getSatsPerMb()
 
       assert.equal(rate, 5700)
-      assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address'))
+      assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 10000 }))
+    })
+
+    it('passes the configured pinServiceQuoteTimeoutMs to axios.get', async () => {
+      const axios = { get: sandbox.stub().resolves({ data: { address: PAYOUT_ADDRESS, satsPerMb: 5700 } }) }
+      const config = makeConfig()
+      config.pinServiceQuoteTimeoutMs = 2500
+      const uut = new PricingProvider({ config, axios })
+
+      await uut.getSatsPerMb()
+
+      assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 2500 }))
+    })
+
+    it('propagates the URL and timeout message when the pin-service quote times out', async () => {
+      const timeoutErr = new Error('timeout of 10000ms exceeded')
+      timeoutErr.code = 'ECONNABORTED'
+      const axios = { get: sandbox.stub().rejects(timeoutErr) }
+      const uut = new PricingProvider({ config: makeConfig(), axios })
+
+      try {
+        await uut.getSatsPerMb()
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'Failed to get a pin price from https://pin.example.com/ipfs/payment-address')
+        assert.include(err.message, 'timeout')
+        assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 10000 }))
+      }
     })
 
     it('uses the injected quote source when provided', async () => {
@@ -148,6 +175,27 @@ describe('#PricingProvider', () => {
       } catch (err) {
         assert.include(err.message, 'Failed to get the BCH/USD spot rate')
       }
+    })
+
+    it('passes the configured spotRateTimeoutMs to axios.get', async () => {
+      const axios = { get: sandbox.stub().resolves({ data: { amount: '512.34' } }) }
+      const uut = new PricingProvider({
+        config: makeConfig({ spotRateTimeoutMs: 2500 }),
+        axios
+      })
+
+      await uut.getSpotRateUsdPerBch()
+
+      assert.isTrue(axios.get.calledOnceWith('https://price-api.example.com/BCH-USD', { timeout: 2500 }))
+    })
+
+    it('defaults the spot-rate timeout to 10000ms', async () => {
+      const axios = { get: sandbox.stub().resolves({ data: { amount: '512.34' } }) }
+      const uut = new PricingProvider({ config: makeConfig(), axios })
+
+      await uut.getSpotRateUsdPerBch()
+
+      assert.isTrue(axios.get.calledOnceWith('https://price-api.example.com/BCH-USD', { timeout: 10000 }))
     })
 
     it('fails closed when the price API returns an unusable body', async () => {

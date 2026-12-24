@@ -30,6 +30,11 @@ const BYTES_PER_MB = 1000000
 const USDC_DECIMALS = 6
 const USDC_SCALE = 10 ** USDC_DECIMALS
 
+// Fallback timeout (ms) for the pin-service quote and the BCH/USD spot-rate
+// fetch when config does not carry a value (e.g. in unit tests). Matches the
+// config defaults: PIN_SERVICE_QUOTE_TIMEOUT_MS / X402_SPOT_RATE_TIMEOUT_MS.
+const DEFAULT_QUOTE_TIMEOUT_MS = 10000
+
 // Accept a numeric, string, or a handful of common price-API response shapes.
 export function parseSpotRateUsdPerBch (data) {
   const candidates = [
@@ -94,6 +99,21 @@ export class PricingProvider {
     return Number.isFinite(raw) && raw > 0 ? raw : defaultSeconds
   }
 
+  // Timeout (ms) for the pin-service payment-address quote. Shared knob with
+  // IpfsUseCases via config.pinServiceQuoteTimeoutMs
+  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 10s).
+  _pinServiceQuoteTimeoutMs () {
+    const raw = Number(this.config?.pinServiceQuoteTimeoutMs)
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTE_TIMEOUT_MS
+  }
+
+  // Timeout (ms) for the BCH/USD spot-rate fetch
+  // (X402_SPOT_RATE_TIMEOUT_MS, default 10s).
+  _spotRateTimeoutMs () {
+    const raw = Number(this._x402Config().spotRateTimeoutMs)
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTE_TIMEOUT_MS
+  }
+
   // Drop the cached sats/MB rate and/or spot rate.
   invalidateCache (which = 'all') {
     if (which === 'all' || which === 'sats') this.satsCache = null
@@ -133,9 +153,10 @@ export class PricingProvider {
     }
 
     const url = `${pinServiceUrl}/ipfs/payment-address`
+    const timeout = this._pinServiceQuoteTimeoutMs()
     let response
     try {
-      response = await this.axios.get(url)
+      response = await this.axios.get(url, { timeout })
     } catch (err) {
       throw new Error(`Failed to get a pin price from ${url}: ${err.message}`)
     }
@@ -160,9 +181,10 @@ export class PricingProvider {
       throw new Error('X402_SPOT_RATE_URL is not configured. Can not convert sats to USDC.')
     }
 
+    const timeout = this._spotRateTimeoutMs()
     let response
     try {
-      response = await this.axios.get(url)
+      response = await this.axios.get(url, { timeout })
     } catch (err) {
       throw new Error(`Failed to get the BCH/USD spot rate from ${url}: ${err.message}`)
     }
