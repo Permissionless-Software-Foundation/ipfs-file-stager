@@ -22,6 +22,7 @@ Optional Features:
   - Open the `POST /ipfs/getBchCost` and `POST /ipfs/getPaymentAddr` endpoints, which quote the cost of a pin: the BCH payout address and the amount in satoshis, including the flat 4,000-sat minimum payment.
   - Open the `POST /ipfs/createPinClaim` endpoint, which publishes a Pin Claim for a payment txid that pays the payout address.
   - Require the `PIN_SERVICE_URL` environment variable. The [pin-service](https://github.com/Permissionless-Software-Foundation/ipfs-file-pin-service) is the only source of the payout address and the sats/MB rate; if it can not be reached, the quote fails closed.
+  - `PIN_SERVICE_QUOTE_TIMEOUT_MS` (default `20000`) bounds the pin-service `payment-address` quote fetch, so a slow or cold-starting pin-service fails fast with `Failed to get a pin price from <url>: ...` instead of hanging until the client timeout. The 20 s default is measurement-driven: a cold quote takes 8.76 s (warm 4.3 s), so keep it comfortably above the cold path (do not tighten below ~15 s).
 
 Per [PS010 v2.0.0](https://github.com/Permissionless-Software-Foundation/specifications), the user pays sats directly to the pin-service payout address (Phase 1: one operator-configured address). This app does not hold a per-payment WIF, does not sweep funds, and does not burn PSF tokens. It only publishes the Pin Claim, with the payment txid in field 2 of the OP_RETURN. The pin-service validates the payment before pinning the file.
 
@@ -42,7 +43,8 @@ Environment variables (documented in `example-run-dev.sh`):
 - `X402_USDC_PAYTO_ADDRESS` (dedicated USDC collection address)
 - `X402_SPOT_RATE_URL` (BCH/USD price-API conversion source; defaults to
   `https://bch.fullstack.cash/v6/price/bchusd`, repointable to any endpoint
-  returning a parseable JSON rate), `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
+  returning a parseable JSON rate), `X402_SPOT_RATE_TIMEOUT_MS` (default
+  `10000`), `X402_SPOT_BUFFER`, `X402_MIN_CHARGE_USDC`
 - `PRIMARY_FACILITATOR`, `ACTIVE_FACILITATORS` (cdp / dexter / payai)
 - `FACILITATOR_KEY_ID`, `FACILITATOR_SECRET_KEY` (Coinbase CDP JWT auth only)
 - Facilitator hardening: `X402_VERIFY_TIMEOUT_MS` (10s), `X402_SETTLE_TIMEOUT_MS`

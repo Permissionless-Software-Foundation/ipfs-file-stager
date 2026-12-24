@@ -186,6 +186,10 @@ const x402Defaults = {
   usdcPerMb: parsePositiveNumber(process.env.X402_USDC_PER_MB, 0.02),
   // Minimum charge in USDC, so dust-sized requests are never underpriced.
   minChargeUsdc: parsePositiveNumber(process.env.X402_MIN_CHARGE_USDC, 0.01),
+  // Hard timeout (ms) for the BCH/USD spot-rate fetch. Without it a slow
+  // price API stalls the request until the client gives up.
+  spotRateTimeoutMs: parsePositiveNumber(process.env.X402_SPOT_RATE_TIMEOUT_MS, 10000),
+
   // Cache TTLs (seconds) for the council sats/MB rate and the spot rate.
   pricingCacheTtlSeconds: parsePositiveNumber(process.env.X402_PRICING_CACHE_TTL, 60),
   spotCacheTtlSeconds: parsePositiveNumber(process.env.X402_SPOT_CACHE_TTL, 60),
@@ -444,6 +448,18 @@ export default {
   pinServiceUrl: process.env.PIN_SERVICE_URL
     ? process.env.PIN_SERVICE_URL.replace(/\/+$/, '')
     : '',
+
+  // Hard timeout (ms) for the pin-service payment-address quote
+  // (GET {pinServiceUrl}/ipfs/payment-address). Shared by IpfsUseCases and
+  // PricingProvider. Default 20s so a slow/cold-starting pin-service fails
+  // fast with "Failed to get a pin price from ..." instead of hanging the
+  // request until the client timeout.
+  // measured cold quote 8.76 s, warm 4.3 s — keep this comfortably above the
+  // cold path (do not tighten below ~15 s).
+  pinServiceQuoteTimeoutMs: parsePositiveNumber(
+    process.env.PIN_SERVICE_QUOTE_TIMEOUT_MS,
+    20000
+  ),
 
   // Account Configuration
   disableNewAccounts: process.env.DISABLE_NEW_ACCOUNTS ? true : false,
