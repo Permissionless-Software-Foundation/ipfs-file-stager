@@ -83,13 +83,13 @@ describe('#config', () => {
     delete process.env.PIN_SERVICE_URL
   })
 
-  it('Should default PIN_SERVICE_QUOTE_TIMEOUT_MS to 10000 ms', async () => {
+  it('Should default PIN_SERVICE_QUOTE_TIMEOUT_MS to 20000 ms', async () => {
     const saved = process.env.PIN_SERVICE_QUOTE_TIMEOUT_MS
     delete process.env.PIN_SERVICE_QUOTE_TIMEOUT_MS
 
     try {
       const { default: common } = await import('../../../config/env/common.js?quoteTimeoutTest=1')
-      assert.equal(common.pinServiceQuoteTimeoutMs, 10000)
+      assert.equal(common.pinServiceQuoteTimeoutMs, 20000)
     } finally {
       if (saved === undefined) {
         delete process.env.PIN_SERVICE_QUOTE_TIMEOUT_MS

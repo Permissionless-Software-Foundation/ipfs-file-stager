@@ -33,7 +33,13 @@ const USDC_SCALE = 10 ** USDC_DECIMALS
 // Fallback timeout (ms) for the pin-service quote and the BCH/USD spot-rate
 // fetch when config does not carry a value (e.g. in unit tests). Matches the
 // config defaults: PIN_SERVICE_QUOTE_TIMEOUT_MS / X402_SPOT_RATE_TIMEOUT_MS.
-const DEFAULT_QUOTE_TIMEOUT_MS = 10000
+// measured cold quote 8.76 s, warm 4.3 s — keep this comfortably above the
+// cold path (do not tighten below ~15 s).
+const DEFAULT_QUOTE_TIMEOUT_MS = 20000
+
+// The spot-rate fetch is a fast price API, not the cold pin-service path, so
+// it keeps the shorter 10s default (X402_SPOT_RATE_TIMEOUT_MS).
+const DEFAULT_SPOT_RATE_TIMEOUT_MS = 10000
 
 // Accept a numeric, string, or a handful of common price-API response shapes.
 export function parseSpotRateUsdPerBch (data) {
@@ -101,7 +107,7 @@ export class PricingProvider {
 
   // Timeout (ms) for the pin-service payment-address quote. Shared knob with
   // IpfsUseCases via config.pinServiceQuoteTimeoutMs
-  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 10s).
+  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 20s).
   _pinServiceQuoteTimeoutMs () {
     const raw = Number(this.config?.pinServiceQuoteTimeoutMs)
     return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTE_TIMEOUT_MS
@@ -111,7 +117,7 @@ export class PricingProvider {
   // (X402_SPOT_RATE_TIMEOUT_MS, default 10s).
   _spotRateTimeoutMs () {
     const raw = Number(this._x402Config().spotRateTimeoutMs)
-    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_QUOTE_TIMEOUT_MS
+    return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SPOT_RATE_TIMEOUT_MS
   }
 
   // Drop the cached sats/MB rate and/or spot rate.

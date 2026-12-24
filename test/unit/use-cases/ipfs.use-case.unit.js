@@ -425,7 +425,7 @@ describe('#ipfs-use-case', () => {
         getStub.firstCall.args[0],
         'https://pin.example.com/ipfs/payment-address'
       )
-      assert.deepEqual(getStub.firstCall.args[1], { timeout: 10000 })
+      assert.deepEqual(getStub.firstCall.args[1], { timeout: 20000 })
     })
 
     it('should use the configured pinServiceQuoteTimeoutMs value', async () => {
@@ -447,7 +447,7 @@ describe('#ipfs-use-case', () => {
 
     it('should fail fast with the URL and timeout message on an axios timeout', async () => {
       uut.config.pinServiceUrl = 'https://pin.example.com'
-      const timeoutErr = new Error('timeout of 10000ms exceeded')
+      const timeoutErr = new Error('timeout of 20000ms exceeded')
       timeoutErr.code = 'ECONNABORTED'
       sandbox.stub(uut.axios, 'get').rejects(timeoutErr)
 

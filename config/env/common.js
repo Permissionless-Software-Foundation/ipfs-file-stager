@@ -451,12 +451,14 @@ export default {
 
   // Hard timeout (ms) for the pin-service payment-address quote
   // (GET {pinServiceUrl}/ipfs/payment-address). Shared by IpfsUseCases and
-  // PricingProvider. Default 10s so a slow/cold-starting pin-service fails
+  // PricingProvider. Default 20s so a slow/cold-starting pin-service fails
   // fast with "Failed to get a pin price from ..." instead of hanging the
   // request until the client timeout.
+  // measured cold quote 8.76 s, warm 4.3 s — keep this comfortably above the
+  // cold path (do not tighten below ~15 s).
   pinServiceQuoteTimeoutMs: parsePositiveNumber(
     process.env.PIN_SERVICE_QUOTE_TIMEOUT_MS,
-    10000
+    20000
   ),
 
   // Account Configuration

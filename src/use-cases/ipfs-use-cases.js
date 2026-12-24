@@ -69,7 +69,9 @@ const UTXO_FETCH_TIMEOUT_MS = 15000
 // ...") rather than stall the request until the client timeout. Overridable
 // via PIN_SERVICE_QUOTE_TIMEOUT_MS / config.pinServiceQuoteTimeoutMs, which is
 // shared with PricingProvider.
-const DEFAULT_PIN_SERVICE_QUOTE_TIMEOUT_MS = 10000
+// measured cold quote 8.76 s, warm 4.3 s — keep this comfortably above the
+// cold path (do not tighten below ~15 s).
+const DEFAULT_PIN_SERVICE_QUOTE_TIMEOUT_MS = 20000
 
 // Short-lived cache for a NON-EMPTY UTXO snapshot per address. A claim only
 // needs one snapshot, so repeated fetches within the window (e.g. a retry)
@@ -451,7 +453,7 @@ class IpfsUseCases {
 
   // Timeout (ms) for the pin-service payment-address quote. Shared knob with
   // PricingProvider via config.pinServiceQuoteTimeoutMs
-  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 10s).
+  // (PIN_SERVICE_QUOTE_TIMEOUT_MS, default 20s).
   _pinServiceQuoteTimeoutMs () {
     const raw = Number(this.config?.pinServiceQuoteTimeoutMs)
     return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_PIN_SERVICE_QUOTE_TIMEOUT_MS

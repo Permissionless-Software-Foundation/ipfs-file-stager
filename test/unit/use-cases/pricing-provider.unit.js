@@ -50,7 +50,7 @@ describe('#PricingProvider', () => {
       const rate = await uut.getSatsPerMb()
 
       assert.equal(rate, 5700)
-      assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 10000 }))
+      assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 20000 }))
     })
 
     it('passes the configured pinServiceQuoteTimeoutMs to axios.get', async () => {
@@ -65,7 +65,7 @@ describe('#PricingProvider', () => {
     })
 
     it('propagates the URL and timeout message when the pin-service quote times out', async () => {
-      const timeoutErr = new Error('timeout of 10000ms exceeded')
+      const timeoutErr = new Error('timeout of 20000ms exceeded')
       timeoutErr.code = 'ECONNABORTED'
       const axios = { get: sandbox.stub().rejects(timeoutErr) }
       const uut = new PricingProvider({ config: makeConfig(), axios })
@@ -76,7 +76,7 @@ describe('#PricingProvider', () => {
       } catch (err) {
         assert.include(err.message, 'Failed to get a pin price from https://pin.example.com/ipfs/payment-address')
         assert.include(err.message, 'timeout')
-        assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 10000 }))
+        assert.isTrue(axios.get.calledOnceWith('https://pin.example.com/ipfs/payment-address', { timeout: 20000 }))
       }
     })
 
