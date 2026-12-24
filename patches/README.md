@@ -74,19 +74,39 @@ golden-transaction regression tests in
 
 ## Dust padding
 
-The pin-service quotes the PS010 §3.3 dust bound of 546 sats (P2PKH-derived),
-which is below the dust floor of a 35-byte P2SH32 script:
+**Superseded for payment outputs by PS010 §3.2/§3.3.** The pin-service now
+quotes `requiredSats()` with the flat 4,000-sat minimum payment:
+
+```
+requiredSats    = max(ceil(fileSizeBytes * satsPerMb / 1e6), 4000)
+minimumAccepted = max(floor(requiredSats * 0.98), 4000)
+```
+
+Every payment leg is therefore >= 4,000 sats, which is far above the dust
+floor of a 35-byte P2SH32 output script. The 546-sat figure this section used
+to quote was the old PS010 §3.3 P2PKH-derived dust bound, and dust padding no
+longer engages for payment outputs.
+
+The P2SH32 dust floor itself is unchanged and is kept here as engineering
+context:
 
 ```
 dust floor = ((outputScriptByteLength) + 148) * 3 = (35 + 148) * 3 = 549 sats
 ```
 
-Only P2SH32 destinations are padded, and the floor is rounded up to the next
-100 sats (600) as a small safety margin for nodes that also count the 9-byte
-output header in the dust calculation. The padding is applied in
-`createTransaction()` before `getNecessaryUtxosAndChange()`, so it is funded
-from the change output and the miner fee is unaffected. Overpaying above the
-quote is accepted by the pin-service (`validatePayment()` in
+The padding is still present in `createTransaction()` (see
+`patches/apply-patches.js`) and is applied to **any** P2SH32 destination output
+whose `amountSat` is below the dust floor rounded up to the next 100 sats
+(600): for a P2SH32 locking script (35 bytes) the computed floor is
+`ceil(((35 + 148) * 3) / 100) * 100 = 600`, a small safety margin for nodes
+that also count the 9-byte output header in the dust calculation. P2PKH and
+P2SH20 outputs are never touched. It is retained defensively: it is a no-op
+for the >= 4,000-sat payment legs, but it still protects any other
+(non-payment) output to a P2SH32 address that is quoted below the dust floor.
+The padding runs in `createTransaction()` before
+`getNecessaryUtxosAndChange()`, so any top-up is funded from the change output
+and the miner fee is unaffected. Overpaying above the quote is accepted by the
+pin-service (`validatePayment()` in
 `ipfs-file-pin-service/src/use-cases/bch-payment.js` only rejects
 `satsPaid < minimumAccepted`).
 
