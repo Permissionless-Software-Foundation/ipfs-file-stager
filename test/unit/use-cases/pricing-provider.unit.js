@@ -254,8 +254,8 @@ describe('#PricingProvider', () => {
         axios
       })
 
-      // 546 sats -> ~$0.003 -> floored at $0.02
-      const result = await uut.usdcForSats(546)
+      // 2,000 sats -> ~$0.010 (below PS010's 4,000-sat minimum payment) -> floored at $0.02
+      const result = await uut.usdcForSats(2000)
 
       assert.isTrue(result.minChargeApplied)
       assert.equal(result.usdc, 0.02)
@@ -274,8 +274,10 @@ describe('#PricingProvider', () => {
       const result = await uut.usdcForSats(200000)
       assert.equal(result.usdcAtomic, '1002000')
 
-      // 546 sats at 501 -> ~$0.0027 -> below min charge
-      const tiny = await uut.usdcForSats(546)
+      // 1,900 sats at 501 -> ~$0.0095 -> below min charge (below PS010's
+      // 4,000-sat minimum payment; 2,000 sats would be ~$0.01002, just over
+      // this test's $0.01 floor)
+      const tiny = await uut.usdcForSats(1900)
       assert.equal(tiny.minChargeApplied, true)
 
       // 10,000 sats = 0.0001 BCH -> $0.0501 -> 50100 atomic
