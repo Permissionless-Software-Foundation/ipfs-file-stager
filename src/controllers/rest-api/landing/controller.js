@@ -49,14 +49,16 @@ a { color: #0b5cad; }
 </ul>
 <p>Read the 60-second agent skill — one curl, no account: <a href="https://file-hosting.cashstack.nl/skill.md"><code>https://file-hosting.cashstack.nl/skill.md</code></a></p>
 <p>Machine-readable manifest: <a href="/.well-known/x402"><code>/.well-known/x402</code></a></p>
-<h2>BCH payment file hosting</h2>
+<h2 id="bch-payment-file-hosting">BCH payment file hosting</h2>
 <p>BCH payment file hosting, done differently: here the payment rail and the receipt are the same object — you pay sats, and the claim transaction on BCH is your receipt (payment txid inside). 5,700 sats per MB, 4,000-sat floor.</p>
+<p>Verify a real claim (mainnet, 2026-12-25): CID <code>bafkreia4p5egj2b5h5nf4wuipcn43hgijt7llm5phrj62go2qx6lnxehyy</code>, claim transaction <code>4837da4ac4cc9f53268c189f75ba5112a618d33f16f07584432f6f93fb4e5fda</code>, payment transaction <code>fe5fef1b25267afef4a82a3121aa6d312ff705025c8c3e32bee45d5cb709dfb7</code>.</p>
 <h2>Honest caveats</h2>
 <ul>
 <li>Uploading publishes the bytes: once the upload returns a CID the file is retrievable via IPFS gateways. Payment buys the durable pin (replication plus an on-chain claim), not confidentiality. Uploads are also irreversible, so never pin secrets, keys, or private documents.</li>
 <li>The filename is written into the pin claim and is permanently public on BCH. Use a neutral label or a content hash, never an internal path or a client name.</li>
 <li>A claim marked <code>settled</code> only means the claim transaction is on-chain. The pin service fetches the bytes in a second stage, and only <code>data_pinned: true</code> proves the file is pinned.</li>
 <li>A receipt is not proof of availability — verify the claim on a block explorer and check <code>data_pinned</code>.</li>
+<li>Keep your own sha256 of the file you uploaded, hash the bytes you fetch, and compare — equal hashes mean the same bytes.</li>
 </ul>
 </main>
 </body>
