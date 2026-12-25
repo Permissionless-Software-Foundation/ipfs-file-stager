@@ -12,6 +12,7 @@ import UserRouter from './users/index.js'
 import ContactRESTController from './contact/index.js'
 import LogsRESTController from './logs/index.js'
 import IpfsRESTController from './ipfs/index.js'
+import LandingRouter from './landing/index.js'
 import config from '../../../config/index.js'
 import UsageRESTController from './usage/index.js'
 
@@ -53,6 +54,10 @@ class RESTControllers {
       const userRouter = new UserRouter(dependencies)
       userRouter.attach(app)
     }
+
+    // Attach the root landing page and crawler files (/, /robots.txt, /sitemap.xml)
+    const landingRouter = new LandingRouter(dependencies)
+    landingRouter.attach(app)
 
     // Attach the REST API Controllers associated with the /contact route
     const contactRESTController = new ContactRESTController(dependencies)

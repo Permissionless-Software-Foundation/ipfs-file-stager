@@ -1,0 +1,105 @@
+/*
+  REST API Controller library for the root landing page, /robots.txt, and
+  /sitemap.xml.
+
+  Copy is the approved receipt-led landing variant. Locked copy lines are
+  taken verbatim from marketing/brain/prices.md (COPY LINES LOCKED, 12-24):
+  rails are never mixed in one sentence, and there is no same-host-fetch
+  claim (file-hosting.cashstack.nl has no download route for paid CIDs).
+*/
+
+// Global npm libraries
+
+const LANDING_PAGE_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cash Stack File Hosting — pin a file in one x402 call</title>
+<meta name="description" content="Pin a file in one x402 call — and keep a receipt the chain can prove.">
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; padding: 2rem 1.25rem; font: 16px/1.6 system-ui, -apple-system, sans-serif; background: #ffffff; color: #111111; }
+main { max-width: 44rem; margin: 0 auto; }
+h1 { font-size: 1.6rem; line-height: 1.3; margin: 0 0 1.25rem; }
+ul { padding-left: 1.25rem; margin: 0 0 1.25rem; }
+li { margin-bottom: 0.75rem; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.95em; }
+a { color: #0b5cad; }
+@media (prefers-color-scheme: dark) {
+  body { background: #111111; color: #eaeaea; }
+  a { color: #7cc4ff; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>Pin a file in one x402 call — and keep a receipt the chain can prove.</h1>
+<ul>
+<li>One POST returns a 402 with a USDC price; retry with a signed payment and the file is pinned. No account, no API key, no card.</li>
+<li>The receipt is a BCH claim transaction with your payment txid inside — verifiable in any block explorer, forever.</li>
+<li>Files pinned by Lighthouse-enabled operators are mirrored to Lighthouse and retrievable at <code>gateway.lighthouse.storage/ipfs/&lt;cid&gt;</code>; retrieval may require a Lighthouse plan from some networks. Verify the claim on a block explorer regardless.</li>
+<li><strong>x402 (USDC on Base):</strong> one cent minimum, two cents per megabyte above half a megabyte (priced per epoch by a 2-of-3 council). <strong>BCH direct:</strong> 5,700 sats per MB, 4,000-sat floor.</li>
+</ul>
+<p>Read the 60-second agent skill — one curl, no account: <a href="https://file-hosting.cashstack.nl/skill.md"><code>https://file-hosting.cashstack.nl/skill.md</code></a></p>
+<p>Machine-readable manifest: <a href="/.well-known/x402"><code>/.well-known/x402</code></a></p>
+</main>
+</body>
+</html>
+`
+
+const ROBOTS_TXT = `User-agent: *
+Allow: /
+Sitemap: https://file-hosting.cashstack.nl/sitemap.xml
+`
+
+const SITEMAP_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://file-hosting.cashstack.nl/</loc></url>
+  <url><loc>https://file-hosting.cashstack.nl/skill.md</loc></url>
+  <url><loc>https://file-hosting.cashstack.nl/.well-known/x402</loc></url>
+</urlset>
+`
+
+class LandingRESTControllerLib {
+  constructor (localConfig = {}) {
+    // Dependency Injection.
+    this.adapters = localConfig.adapters
+    if (!this.adapters) {
+      throw new Error(
+        'Instance of Adapters library required when instantiating /landing REST Controller.'
+      )
+    }
+    this.useCases = localConfig.useCases
+    if (!this.useCases) {
+      throw new Error(
+        'Instance of Use Cases library required when instantiating /landing REST Controller.'
+      )
+    }
+
+    // Bind 'this' object to all subfunctions.
+    this.getLandingPage = this.getLandingPage.bind(this)
+    this.getRobotsTxt = this.getRobotsTxt.bind(this)
+    this.getSitemapXml = this.getSitemapXml.bind(this)
+  }
+
+  getLandingPage (ctx) {
+    ctx.status = 200
+    ctx.type = 'text/html; charset=utf-8'
+    ctx.body = LANDING_PAGE_HTML
+  }
+
+  getRobotsTxt (ctx) {
+    ctx.status = 200
+    ctx.type = 'text/plain; charset=utf-8'
+    ctx.body = ROBOTS_TXT
+  }
+
+  getSitemapXml (ctx) {
+    ctx.status = 200
+    ctx.type = 'application/xml; charset=utf-8'
+    ctx.body = SITEMAP_XML
+  }
+}
+
+export default LandingRESTControllerLib
