@@ -6,6 +6,11 @@
   taken verbatim from marketing/brain/prices.md (COPY LINES LOCKED, 12-24):
   rails are never mixed in one sentence, and there is no same-host-fetch
   claim (file-hosting.cashstack.nl has no download route for paid CIDs).
+
+  The 'BCH payment file hosting' definition section and the 'Honest caveats'
+  section mirror the npm package README (psffpp-x402-mcp) specificity, per the
+  MKT-027 v2 AI-visibility findings. The pin service's second stage is
+  described as fetching the bytes, never as a download from this host.
 */
 
 // Global npm libraries
@@ -22,6 +27,7 @@ const LANDING_PAGE_HTML = `<!DOCTYPE html>
 body { margin: 0; padding: 2rem 1.25rem; font: 16px/1.6 system-ui, -apple-system, sans-serif; background: #ffffff; color: #111111; }
 main { max-width: 44rem; margin: 0 auto; }
 h1 { font-size: 1.6rem; line-height: 1.3; margin: 0 0 1.25rem; }
+h2 { font-size: 1.15rem; line-height: 1.35; margin: 1.75rem 0 0.75rem; }
 ul { padding-left: 1.25rem; margin: 0 0 1.25rem; }
 li { margin-bottom: 0.75rem; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.95em; }
@@ -43,6 +49,15 @@ a { color: #0b5cad; }
 </ul>
 <p>Read the 60-second agent skill — one curl, no account: <a href="https://file-hosting.cashstack.nl/skill.md"><code>https://file-hosting.cashstack.nl/skill.md</code></a></p>
 <p>Machine-readable manifest: <a href="/.well-known/x402"><code>/.well-known/x402</code></a></p>
+<h2>BCH payment file hosting</h2>
+<p>BCH payment file hosting, done differently: here the payment rail and the receipt are the same object — you pay sats, and the claim transaction on BCH is your receipt (payment txid inside). 5,700 sats per MB, 4,000-sat floor.</p>
+<h2>Honest caveats</h2>
+<ul>
+<li>Uploading publishes the bytes: once the upload returns a CID the file is retrievable via IPFS gateways. Payment buys the durable pin (replication plus an on-chain claim), not confidentiality. Uploads are also irreversible, so never pin secrets, keys, or private documents.</li>
+<li>The filename is written into the pin claim and is permanently public on BCH. Use a neutral label or a content hash, never an internal path or a client name.</li>
+<li>A claim marked <code>settled</code> only means the claim transaction is on-chain. The pin service fetches the bytes in a second stage, and only <code>data_pinned: true</code> proves the file is pinned.</li>
+<li>A receipt is not proof of availability — verify the claim on a block explorer and check <code>data_pinned</code>.</li>
+</ul>
 </main>
 </body>
 </html>
