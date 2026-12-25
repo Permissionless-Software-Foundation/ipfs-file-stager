@@ -112,6 +112,64 @@ describe('#Landing REST API', () => {
       assert.notInclude(ctx.body.toLowerCase(), 'download')
       assert.notInclude(ctx.body.toLowerCase(), '100% mirrored')
       assert.notInclude(ctx.body.toLowerCase(), 'pin and fetch')
+      assert.notInclude(ctx.body.toLowerCase(), 'cheaper than')
+    })
+
+    it('should define "BCH payment file hosting" without mixing rails', () => {
+      uut.getLandingPage(ctx)
+
+      assert.include(ctx.body, '<h2>BCH payment file hosting</h2>')
+      assert.include(
+        ctx.body,
+        'BCH payment file hosting, done differently: here the payment rail and the receipt are the same object — you pay sats, and the claim transaction on BCH is your receipt (payment txid inside).'
+      )
+      assert.include(ctx.body, '5,700 sats per MB, 4,000-sat floor.')
+
+      // The BCH definition paragraph must not mention USDC/x402 pricing.
+      const definitionParagraph = ctx.body
+        .split('\n')
+        .find(line => line.startsWith('<p>BCH payment file hosting,'))
+      assert.isString(definitionParagraph)
+      assert.notInclude(definitionParagraph, 'USDC')
+      assert.notInclude(definitionParagraph, 'x402')
+    })
+
+    it('should include the honest caveats section mirroring the npm README', () => {
+      uut.getLandingPage(ctx)
+
+      assert.include(ctx.body, '<h2>Honest caveats</h2>')
+
+      // Publishing: payment buys the pin, not confidentiality.
+      assert.include(
+        ctx.body,
+        'Uploading publishes the bytes: once the upload returns a CID the file is retrievable via IPFS gateways.'
+      )
+      assert.include(
+        ctx.body,
+        'Payment buys the durable pin (replication plus an on-chain claim), not confidentiality.'
+      )
+
+      // Filename is permanently public on BCH.
+      assert.include(
+        ctx.body,
+        'The filename is written into the pin claim and is permanently public on BCH.'
+      )
+
+      // Two stages: settled != pinned; only data_pinned: true proves the pin.
+      assert.include(
+        ctx.body,
+        'A claim marked <code>settled</code> only means the claim transaction is on-chain.'
+      )
+      assert.include(
+        ctx.body,
+        'The pin service fetches the bytes in a second stage, and only <code>data_pinned: true</code> proves the file is pinned.'
+      )
+
+      // A receipt is not proof of availability.
+      assert.include(
+        ctx.body,
+        'A receipt is not proof of availability — verify the claim on a block explorer and check <code>data_pinned</code>.'
+      )
     })
   })
 
