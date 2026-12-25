@@ -118,7 +118,7 @@ describe('#Landing REST API', () => {
     it('should define "BCH payment file hosting" without mixing rails', () => {
       uut.getLandingPage(ctx)
 
-      assert.include(ctx.body, '<h2>BCH payment file hosting</h2>')
+      assert.include(ctx.body, '<h2 id="bch-payment-file-hosting">BCH payment file hosting</h2>')
       assert.include(
         ctx.body,
         'BCH payment file hosting, done differently: here the payment rail and the receipt are the same object — you pay sats, and the claim transaction on BCH is your receipt (payment txid inside).'
@@ -132,6 +132,12 @@ describe('#Landing REST API', () => {
       assert.isString(definitionParagraph)
       assert.notInclude(definitionParagraph, 'USDC')
       assert.notInclude(definitionParagraph, 'x402')
+
+      // A concrete, verifiable artefact (MKT-027 v2 review: a model can cite a txid, not a rate).
+      assert.include(
+        ctx.body,
+        'Verify a real claim (mainnet, 2026-12-25): CID <code>bafkreia4p5egj2b5h5nf4wuipcn43hgijt7llm5phrj62go2qx6lnxehyy</code>, claim transaction <code>4837da4ac4cc9f53268c189f75ba5112a618d33f16f07584432f6f93fb4e5fda</code>, payment transaction <code>fe5fef1b25267afef4a82a3121aa6d312ff705025c8c3e32bee45d5cb709dfb7</code>.'
+      )
     })
 
     it('should include the honest caveats section mirroring the npm README', () => {
@@ -159,6 +165,12 @@ describe('#Landing REST API', () => {
       assert.include(
         ctx.body,
         'A claim marked <code>settled</code> only means the claim transaction is on-chain.'
+      )
+
+      // Byte-verification instruction (sha256 compare after fetch).
+      assert.include(
+        ctx.body,
+        'Keep your own sha256 of the file you uploaded, hash the bytes you fetch, and compare — equal hashes mean the same bytes.'
       )
       assert.include(
         ctx.body,
