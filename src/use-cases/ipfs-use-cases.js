@@ -576,8 +576,8 @@ class IpfsUseCases {
 
   // Tier 2: stream the CID from the pin-service
   // (GET {pinServiceUrl}/ipfs/download-cid/:cid), which fetches ANY CID from
-  // the IPFS network. Returns null on a 404 (miss); other upstream errors
-  // propagate to the caller.
+  // the IPFS network. Returns null on a 404 or a 200 + text/html SPA catch-all
+  // page (miss); other upstream errors propagate to the caller.
   async _tryPinServiceDownload ({ cid, filename }) {
     const base = this.config?.pinServiceUrl
       ? String(this.config.pinServiceUrl).replace(/\/+$/, '')
@@ -605,12 +605,31 @@ class IpfsUseCases {
       throw new Error(`pin-service returned no content for CID ${cid}`)
     }
 
+    // This route serves binary file bytes; the pin-service download endpoint
+    // serves octet-stream. A 200 + text/html means the upstream route does not
+    // exist (SPA catch-all index page), so treat it as a miss and let the next
+    // tier run. Never stream HTML from a proxy tier. (User HTML files are
+    // unaffected: tier 1 streams their bytes straight from local Helia with no
+    // content-type involved.)
+    const contentType = String(response.headers?.['content-type'] || '')
+    if (contentType.toLowerCase().startsWith('text/html')) {
+      console.log(`[download] pin-service miss for ${cid} (200 ${contentType || 'text/html'})`)
+      return null
+    }
+
+    // Guard stream-ness: a non-stream body (e.g. a buffered string/object) must
+    // never be handed back as a readStream.
+    if (typeof response.data.on !== 'function') {
+      throw new Error(`pin-service returned a non-stream body for CID ${cid}`)
+    }
+
     return { filename, readStream: response.data }
   }
 
   // Tier 3: stream the CID from the Lighthouse gateway
-  // (GET {lighthouseGatewayUrl}/ipfs/:cid). Returns null on a 404 (miss);
-  // other upstream errors propagate to the caller.
+  // (GET {lighthouseGatewayUrl}/ipfs/:cid). Returns null on a 404 or a
+  // 200 + text/html SPA catch-all page (miss); other upstream errors propagate
+  // to the caller.
   async _tryLighthouseDownload ({ cid, filename }) {
     const configured = this.config?.lighthouseGatewayUrl
       ? String(this.config.lighthouseGatewayUrl)
@@ -636,6 +655,23 @@ class IpfsUseCases {
     if (response?.status === 404) return null
     if (!response || !response.data) {
       throw new Error(`Lighthouse gateway returned no content for CID ${cid}`)
+    }
+
+    // This route serves binary file bytes; the Lighthouse gateway download
+    // endpoint serves octet-stream. A 200 + text/html means the upstream route
+    // does not exist (SPA catch-all page), so treat it as a miss. Never stream
+    // HTML from a proxy tier. (User HTML files are unaffected: tier 1 streams
+    // their bytes straight from local Helia with no content-type involved.)
+    const contentType = String(response.headers?.['content-type'] || '')
+    if (contentType.toLowerCase().startsWith('text/html')) {
+      console.log(`[download] Lighthouse gateway miss for ${cid} (200 ${contentType || 'text/html'})`)
+      return null
+    }
+
+    // Guard stream-ness: a non-stream body (e.g. a buffered string/object) must
+    // never be handed back as a readStream.
+    if (typeof response.data.on !== 'function') {
+      throw new Error(`Lighthouse gateway returned a non-stream body for CID ${cid}`)
     }
 
     return { filename, readStream: response.data }

@@ -233,6 +233,65 @@ describe('#ipfs-use-case downloadFile', () => {
         assert.equal(getStub.firstCall.args[0], `${PIN_URL}/ipfs/download-cid/${CIDV1}`)
       }
     })
+
+    it('treats a 200 + text/html SPA catch-all page as a miss and falls through to Lighthouse', async () => {
+      const uut = makeUut(makeHelia())
+      const htmlBody = Readable.from([Buffer.from('<html>catch-all</html>')])
+      const lhStream = Readable.from([Buffer.from('real bytes')])
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().resolves({
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        data: htmlBody
+      })
+      getStub.onSecondCall().resolves({ status: 200, data: lhStream })
+
+      const result = await uut.downloadFile({ cid: CIDV1 })
+
+      assert.strictEqual(result.readStream, lhStream)
+      assert.equal(getStub.callCount, 2)
+      assert.equal(getStub.firstCall.args[0], `${PIN_URL}/ipfs/download-cid/${CIDV1}`)
+      assert.equal(getStub.secondCall.args[0], `${LIGHTHOUSE_URL}/ipfs/${CIDV1}`)
+      assert.equal((await streamToBuffer(result.readStream)).toString(), 'real bytes')
+    })
+
+    it('yields a 404 when pin-service serves 200 + text/html and Lighthouse misses', async () => {
+      const uut = makeUut(makeHelia())
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().resolves({
+        status: 200,
+        headers: { 'content-type': 'TEXT/HTML' },
+        data: Readable.from([Buffer.from('<html>catch-all</html>')])
+      })
+      getStub.onSecondCall().rejects(notFoundError())
+
+      try {
+        await uut.downloadFile({ cid: CIDV1 })
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, `No file found for CID ${CIDV1}`)
+        assert.equal(getStub.callCount, 2)
+      }
+    })
+
+    it('throws when the pin-service returns a non-stream body', async () => {
+      const uut = makeUut(makeHelia())
+      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+        data: 'a buffered string, not a stream'
+      })
+
+      try {
+        await uut.downloadFile({ cid: CIDV1 })
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.include(err.message, 'pin-service')
+        assert.include(err.message, 'non-stream')
+        assert.isTrue(getStub.calledOnce)
+      }
+    })
   })
 
   describe('Tier 3: Lighthouse gateway', () => {
@@ -296,6 +355,46 @@ describe('#ipfs-use-case downloadFile', () => {
         assert.fail('Unexpected result')
       } catch (err) {
         assert.equal(err.message, 'gateway timeout')
+        assert.equal(getStub.callCount, 2)
+      }
+    })
+
+    it('treats a Lighthouse 200 + text/html body as a miss (404 overall)', async () => {
+      const uut = makeUut(makeHelia())
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().rejects(notFoundError())
+      getStub.onSecondCall().resolves({
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+        data: Readable.from([Buffer.from('<html>catch-all</html>')])
+      })
+
+      try {
+        await uut.downloadFile({ cid: CIDV1 })
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, `No file found for CID ${CIDV1}`)
+        assert.equal(getStub.callCount, 2)
+      }
+    })
+
+    it('throws when the Lighthouse gateway returns a non-stream body', async () => {
+      const uut = makeUut(makeHelia())
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().rejects(notFoundError())
+      getStub.onSecondCall().resolves({
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+        data: { not: 'a stream' }
+      })
+
+      try {
+        await uut.downloadFile({ cid: CIDV1 })
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.include(err.message, 'Lighthouse')
+        assert.include(err.message, 'non-stream')
         assert.equal(getStub.callCount, 2)
       }
     })
