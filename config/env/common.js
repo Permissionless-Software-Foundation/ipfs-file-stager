@@ -449,6 +449,13 @@ export default {
     ? process.env.PIN_SERVICE_URL.replace(/\/+$/, '')
     : '',
 
+  // Base URL of the Lighthouse IPFS gateway, used as the last-resort tier of
+  // the free thin-proxy download route (GET /ipfs/download/:cid). The CID is
+  // appended as /ipfs/<cid>. Override with LIGHTHOUSE_GATEWAY_URL; a trailing
+  // slash is stripped.
+  lighthouseGatewayUrl: ((process.env.LIGHTHOUSE_GATEWAY_URL || '').trim() ||
+    'https://gateway.lighthouse.storage').replace(/\/+$/, ''),
+
   // Hard timeout (ms) for the pin-service payment-address quote
   // (GET {pinServiceUrl}/ipfs/payment-address). Shared by IpfsUseCases and
   // PricingProvider. Default 20s so a slow/cold-starting pin-service fails

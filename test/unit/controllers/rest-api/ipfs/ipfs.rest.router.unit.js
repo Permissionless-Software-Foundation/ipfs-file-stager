@@ -84,5 +84,20 @@ describe('#IPFS-REST-Router', () => {
       )
       assert.isOk(layer, 'claim-status route must be registered')
     })
+
+    it('should register the free download routes', () => {
+      const app = { use: () => {} }
+      uut.attach(app)
+
+      const cidRoute = uut.router.stack.find(
+        l => l.path === '/ipfs/download/:cid' && l.methods.includes('GET')
+      )
+      assert.isOk(cidRoute, 'GET /ipfs/download/:cid must be registered')
+
+      const nameRoute = uut.router.stack.find(
+        l => l.path === '/ipfs/download/:cid/:name' && l.methods.includes('GET')
+      )
+      assert.isOk(nameRoute, 'GET /ipfs/download/:cid/:name must be registered')
+    })
   })
 })

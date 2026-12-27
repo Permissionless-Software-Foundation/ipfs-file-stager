@@ -12,6 +12,7 @@
 // import { exporter } from 'ipfs-unixfs-exporter'
 import fs from 'fs'
 import path from 'path'
+import { Readable } from 'stream'
 import axios from 'axios'
 import PSFFPP from 'psffpp'
 import { CID } from 'multiformats/cid'
@@ -30,9 +31,15 @@ import { getPaymentReference } from '../lib/x402/payment-reference.js'
 import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
 import { computeRequiredUsdcAtomic, minUsdcAtomic } from '../lib/x402/quote.js'
 import { defaultQuoteStore } from '../lib/x402/quote-store.js'
+import { isValidCid } from '../lib/cid-validation.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
+
+// Timeout (ms) for the upstream tiers (pin-service, Lighthouse gateway) of the
+// free thin-proxy download route. Covers connect + response headers; once the
+// stream is handed back there is no further axios timeout.
+const DOWNLOAD_PROXY_TIMEOUT_MS = 30000
 
 // Uploaded CID -> size entries older than this are pruned on load/save, so the
 // persisted staged-sizes file can not grow without bound.
@@ -102,6 +109,12 @@ class IpfsUseCases {
     // Bind 'this' object to all class subfunctions.
     this.upload = this.upload.bind(this)
     this.stat = this.stat.bind(this)
+    this.downloadFile = this.downloadFile.bind(this)
+    this._resolveDownloadFilename = this._resolveDownloadFilename.bind(this)
+    this._sanitizeFilename = this._sanitizeFilename.bind(this)
+    this._tryLocalDownload = this._tryLocalDownload.bind(this)
+    this._tryPinServiceDownload = this._tryPinServiceDownload.bind(this)
+    this._tryLighthouseDownload = this._tryLighthouseDownload.bind(this)
     this._toCid = this._toCid.bind(this)
     this.clearStagedFiles = this.clearStagedFiles.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
@@ -409,6 +422,223 @@ class IpfsUseCases {
       console.error('Error in ipfs-use-cases.js/stat()')
       throw err
     }
+  }
+
+  // Download a file by CID for the free thin-proxy route
+  // (GET /ipfs/download/:cid and /ipfs/download/:cid/:name).
+  //
+  // Tiered chain, streamed end to end (no whole-file buffering):
+  //   1. Local Helia blockstore (files this stager uploaded and still holds).
+  //   2. pin-service: GET {pinServiceUrl}/ipfs/download-cid/:cid (fetches ANY
+  //      CID from the IPFS network; covers aged-out staged files).
+  //   3. Lighthouse gateway: GET {lighthouseGatewayUrl}/ipfs/:cid.
+  //
+  // A miss at every tier throws a 404. Upstream transport errors are propagated
+  // to the controller's handleError(). Returns { filename, readStream }.
+  async downloadFile (inObj = {}) {
+    try {
+      const { cid, name } = inObj
+
+      // Validate the CID before any fetch. Rejects URL/path tricks (400).
+      if (!isValidCid(cid)) {
+        const err = new Error('Invalid CID')
+        err.status = 400
+        throw err
+      }
+
+      const filename = this._resolveDownloadFilename({ cid, name })
+
+      // Tier 1: local Helia node.
+      const localResult = await this._tryLocalDownload({ cid, name, filename })
+      if (localResult) return localResult
+
+      // Tier 2: pin-service download-cid endpoint.
+      const pinResult = await this._tryPinServiceDownload({ cid, filename })
+      if (pinResult) return pinResult
+
+      // Tier 3: Lighthouse gateway.
+      const lighthouseResult = await this._tryLighthouseDownload({ cid, filename })
+      if (lighthouseResult) return lighthouseResult
+
+      // Every tier missed.
+      const err = new Error(`No file found for CID ${cid}`)
+      err.status = 404
+      throw err
+    } catch (err) {
+      console.error('Error in ipfs-use-cases.js/downloadFile(): ', err)
+      throw err
+    }
+  }
+
+  // Resolve the download filename: uploaded filename metadata if the stager
+  // has a staged record for the CID, else the :name path segment, else the CID
+  // itself. (Staged records do not currently persist a filename; the lookup
+  // is guarded so a future record shape is honored automatically.)
+  _resolveDownloadFilename ({ cid, name }) {
+    if (Array.isArray(this.cids)) {
+      const staged = this.cids.find(
+        entry => entry && entry.cid === cid && typeof entry.filename === 'string' && entry.filename
+      )
+      if (staged) return this._sanitizeFilename(staged.filename, cid)
+    }
+
+    if (typeof name === 'string' && name.trim()) {
+      return this._sanitizeFilename(name, cid)
+    }
+
+    return cid
+  }
+
+  // Keep a filename safe for a Content-Disposition attachment header: drop any
+  // directory component (path traversal), control characters, and quotes.
+  _sanitizeFilename (name, fallback) {
+    if (typeof name !== 'string') return fallback
+    const base = path.basename(name.replace(/\\/g, '/')).trim()
+    // Drop control characters and double quotes (avoid header injection).
+    const cleaned = Array.from(base)
+      .filter(ch => {
+        const code = ch.charCodeAt(0)
+        return code >= 0x20 && code !== 0x7f && ch !== '"'
+      })
+      .join('')
+      .trim()
+    if (!cleaned || cleaned === '.' || cleaned === '..') return fallback
+    return cleaned
+  }
+
+  // Tier 1: serve the CID from this stager's own Helia node. Returns null when
+  // the CID is not present locally (or the local node is not available), so
+  // the caller falls through to the next tier.
+  async _tryLocalDownload ({ cid, name, filename }) {
+    const helia = this.adapters?.ipfs?.ipfs
+    if (!helia || !helia.fs || typeof helia.fs.ls !== 'function' || typeof helia.fs.cat !== 'function') {
+      return null
+    }
+
+    let cidObj
+    try {
+      cidObj = this._toCid(cid)
+    } catch (err) {
+      return null
+    }
+
+    // Fast local-presence check when the blockstore exposes has(): avoid a
+    // network walk for a CID this node does not hold.
+    if (helia.blockstore && typeof helia.blockstore.has === 'function') {
+      try {
+        const has = await helia.blockstore.has(cidObj)
+        if (!has) return null
+      } catch (err) {
+        return null
+      }
+    }
+
+    // List the CID content. A throw here means the CID is not available
+    // locally: fall through to the next tier.
+    const contentArray = []
+    try {
+      for await (const entry of helia.fs.ls(cidObj)) {
+        contentArray.push(entry)
+      }
+    } catch (err) {
+      console.log(`[download] local miss for ${cid}: ${err.message || err}`)
+      return null
+    }
+
+    // Uploads are wrapped with a directory, so the CID usually points at a
+    // directory holding one file. Match the pin-service downloadFile pattern:
+    // use the :name segment when provided, else the first wrapped file name.
+    let fullCid = cid
+    let detectedName = null
+    if (typeof name === 'string' && name.trim()) {
+      fullCid = `${cid}/${name}`
+    } else {
+      for (const entry of contentArray) {
+        if (entry && entry.name && entry.name !== cid) {
+          fullCid = `${cid}/${entry.name}`
+          detectedName = entry.name
+          break
+        }
+      }
+    }
+
+    let outFilename = filename
+    if (detectedName && (!outFilename || outFilename === cid)) {
+      outFilename = this._sanitizeFilename(detectedName, cid)
+    }
+
+    // helia.fs.cat() returns an async iterable of chunks; Readable.from()
+    // streams them without buffering the whole file in memory.
+    const readStream = Readable.from(helia.fs.cat(fullCid))
+
+    return { filename: outFilename, readStream }
+  }
+
+  // Tier 2: stream the CID from the pin-service
+  // (GET {pinServiceUrl}/ipfs/download-cid/:cid), which fetches ANY CID from
+  // the IPFS network. Returns null on a 404 (miss); other upstream errors
+  // propagate to the caller.
+  async _tryPinServiceDownload ({ cid, filename }) {
+    const base = this.config?.pinServiceUrl
+      ? String(this.config.pinServiceUrl).replace(/\/+$/, '')
+      : ''
+    if (!base) return null
+
+    const url = `${base}/ipfs/download-cid/${encodeURIComponent(cid)}`
+
+    let response
+    try {
+      response = await this.axios.get(url, {
+        responseType: 'stream',
+        timeout: DOWNLOAD_PROXY_TIMEOUT_MS
+      })
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        console.log(`[download] pin-service miss for ${cid} (404)`)
+        return null
+      }
+      throw err
+    }
+
+    if (response?.status === 404) return null
+    if (!response || !response.data) {
+      throw new Error(`pin-service returned no content for CID ${cid}`)
+    }
+
+    return { filename, readStream: response.data }
+  }
+
+  // Tier 3: stream the CID from the Lighthouse gateway
+  // (GET {lighthouseGatewayUrl}/ipfs/:cid). Returns null on a 404 (miss);
+  // other upstream errors propagate to the caller.
+  async _tryLighthouseDownload ({ cid, filename }) {
+    const configured = this.config?.lighthouseGatewayUrl
+      ? String(this.config.lighthouseGatewayUrl)
+      : ''
+    const base = (configured.trim() || 'https://gateway.lighthouse.storage').replace(/\/+$/, '')
+
+    const url = `${base}/ipfs/${encodeURIComponent(cid)}`
+
+    let response
+    try {
+      response = await this.axios.get(url, {
+        responseType: 'stream',
+        timeout: DOWNLOAD_PROXY_TIMEOUT_MS
+      })
+    } catch (err) {
+      if (err?.response?.status === 404) {
+        console.log(`[download] Lighthouse gateway miss for ${cid} (404)`)
+        return null
+      }
+      throw err
+    }
+
+    if (response?.status === 404) return null
+    if (!response || !response.data) {
+      throw new Error(`Lighthouse gateway returned no content for CID ${cid}`)
+    }
+
+    return { filename, readStream: response.data }
   }
 
   // Clear staged files.

@@ -78,6 +78,10 @@ class IpfsUseCaseMock {
   async stat() {
     return {}
   }
+
+  async downloadFile() {
+    return {}
+  }
   async createPinClaim() {
     return {}
   }

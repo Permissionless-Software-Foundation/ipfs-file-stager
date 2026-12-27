@@ -8,6 +8,7 @@
 import wlogger from '../../../adapters/wlogger.js'
 import config from '../../../../config/index.js'
 import { extractX402Payment } from '../../../lib/x402/payment-header.js'
+import { isValidCid } from '../../../lib/cid-validation.js'
 
 class IpfsRESTControllerLib {
   constructor (localConfig = {}) {
@@ -39,6 +40,7 @@ class IpfsRESTControllerLib {
     this.getThisNode = this.getThisNode.bind(this)
     this.upload = this.upload.bind(this)
     this.stat = this.stat.bind(this)
+    this.downloadFile = this.downloadFile.bind(this)
     this.getPaymentAddr = this.getPaymentAddr.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
@@ -298,6 +300,51 @@ class IpfsRESTControllerLib {
       ctx.body = result
     } catch (err) {
       wlogger.error('Error in ipfs/controller.js/stat(): ', err)
+      this.handleError(ctx, err)
+    }
+  }
+
+  /**
+   * @api {get} /ipfs/download/:cid Download a file by CID (free thin proxy)
+   * @apiPermission public
+   * @apiName DownloadFile
+   * @apiGroup REST IPFS
+   *
+   * @apiDescription Free, unauthenticated download route for staged and pinned
+   * CIDs (retrieval is free in the PSFFPP model; pinning is the paid act). The
+   * stager streams the bytes from the first tier that has the CID: its own
+   * Helia node, then the pin-service (`/ipfs/download-cid/:cid`), then the
+   * Lighthouse gateway (`/ipfs/:cid`). No x402 payment header is required.
+   *
+   * @apiParam {String} cid Content Identifier (CIDv0 or CIDv1 base32).
+   * @apiParam {String} [name] Optional filename, used for the Content-Disposition
+   * attachment header (and to address a file inside a wrapped directory CID).
+   *
+   * @apiExample Example usage:
+   * curl -X GET localhost:5040/ipfs/download/bafybeidhiave6yci6gih6ixv5dp63p2qsgfxei4fwg77fov45qezewlpgq
+   *
+   * @apiError BadRequest Invalid CID.
+   * @apiError NotFound No tier could serve the CID.
+   */
+  // Free thin-proxy download of a staged or pinned CID. Streams end to end.
+  async downloadFile (ctx) {
+    try {
+      const { cid, name } = ctx.params || {}
+
+      // Validate the CID before any fetch (defense in depth: the use case also
+      // validates). Invalid CIDs return 400.
+      if (!isValidCid(cid)) {
+        const err = new Error('Invalid CID')
+        err.status = 400
+        throw err
+      }
+
+      const { filename, readStream } = await this.useCases.ipfs.downloadFile({ cid, name })
+
+      ctx.body = readStream
+      ctx.attachment(filename)
+    } catch (err) {
+      wlogger.error('Error in ipfs/controller.js/downloadFile():', err)
       this.handleError(ctx, err)
     }
   }

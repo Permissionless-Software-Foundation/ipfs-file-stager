@@ -538,4 +538,85 @@ describe('#IPFS REST API', () => {
       }
     })
   })
+
+  describe('#downloadFile', () => {
+    const VALID_CID = 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m'
+
+    it('should return 400 on an invalid CID before calling the use case', async () => {
+      const stub = sandbox.stub(uut.useCases.ipfs, 'downloadFile').resolves({
+        filename: 'x.txt',
+        readStream: {}
+      })
+      ctx.params = { cid: 'not-a-cid' }
+
+      try {
+        await uut.downloadFile(ctx)
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 400)
+        assert.include(err.message, 'Invalid CID')
+        assert.isFalse(stub.called)
+      }
+    })
+
+    it('should reject a path-traversal CID with 400', async () => {
+      const stub = sandbox.stub(uut.useCases.ipfs, 'downloadFile').resolves({
+        filename: 'x.txt',
+        readStream: {}
+      })
+      ctx.params = { cid: '../../etc/passwd' }
+
+      try {
+        await uut.downloadFile(ctx)
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 400)
+        assert.isFalse(stub.called)
+      }
+    })
+
+    it('should stream the body and set the attachment header', async () => {
+      const readStream = { fake: 'stream' }
+      const stub = sandbox.stub(uut.useCases.ipfs, 'downloadFile').resolves({
+        filename: 'report.pdf',
+        readStream
+      })
+      ctx.params = { cid: VALID_CID, name: 'report.pdf' }
+
+      await uut.downloadFile(ctx)
+
+      assert.isTrue(stub.calledOnceWith({ cid: VALID_CID, name: 'report.pdf' }))
+      assert.strictEqual(ctx.body, readStream)
+      assert.include(ctx.response.get('Content-Disposition'), 'report.pdf')
+      assert.include(ctx.response.get('Content-Disposition'), 'attachment')
+    })
+
+    it('should propagate a 404 from the use case', async () => {
+      const err404 = new Error('No file found for CID ' + VALID_CID)
+      err404.status = 404
+      sandbox.stub(uut.useCases.ipfs, 'downloadFile').rejects(err404)
+      ctx.params = { cid: VALID_CID }
+
+      try {
+        await uut.downloadFile(ctx)
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, 'No file found for CID')
+      }
+    })
+
+    it('should return 422 on an unhandled use case error', async () => {
+      sandbox.stub(uut.useCases.ipfs, 'downloadFile').rejects(new Error('upstream exploded'))
+      ctx.params = { cid: VALID_CID }
+
+      try {
+        await uut.downloadFile(ctx)
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'upstream exploded')
+      }
+    })
+  })
 })
