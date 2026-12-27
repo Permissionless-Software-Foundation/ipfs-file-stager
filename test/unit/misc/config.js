@@ -196,3 +196,35 @@ describe('#config BOOTSTRAP_SERVERS', () => {
     assert.equal(threw, true)
   })
 })
+
+describe('#config LIGHTHOUSE_GATEWAY_URL', () => {
+  let saved
+
+  before(() => {
+    saved = process.env.LIGHTHOUSE_GATEWAY_URL
+  })
+
+  afterEach(() => {
+    if (saved === undefined) {
+      delete process.env.LIGHTHOUSE_GATEWAY_URL
+    } else {
+      process.env.LIGHTHOUSE_GATEWAY_URL = saved
+    }
+  })
+
+  it('Should default to https://gateway.lighthouse.storage', async () => {
+    delete process.env.LIGHTHOUSE_GATEWAY_URL
+
+    const { default: common } = await import('../../../config/env/common.js?lighthouseTest=1')
+
+    assert.equal(common.lighthouseGatewayUrl, 'https://gateway.lighthouse.storage')
+  })
+
+  it('Should honor LIGHTHOUSE_GATEWAY_URL and strip a trailing slash', async () => {
+    process.env.LIGHTHOUSE_GATEWAY_URL = 'https://lh.example.com/'
+
+    const { default: common } = await import('../../../config/env/common.js?lighthouseTest=2')
+
+    assert.equal(common.lighthouseGatewayUrl, 'https://lh.example.com')
+  })
+})

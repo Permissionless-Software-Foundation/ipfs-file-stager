@@ -4,8 +4,10 @@
 
   Copy is the approved receipt-led landing variant. Locked copy lines are
   taken verbatim from marketing/brain/prices.md (COPY LINES LOCKED, 12-24):
-  rails are never mixed in one sentence, and there is no same-host-fetch
-  claim (file-hosting.cashstack.nl has no download route for paid CIDs).
+  rails are never mixed in one sentence, and the landing copy makes no
+  same-host-fetch claim. (The rendered copy predates the free thin-proxy
+  download route GET /ipfs/download/:cid[/:name] in the /ipfs controller;
+  updating the landing copy itself is deferred to the MKT-027 follow-up.)
 
   The 'BCH payment file hosting' definition section and the 'Honest caveats'
   section mirror the npm package README (psffpp-x402-mcp) specificity, per the
