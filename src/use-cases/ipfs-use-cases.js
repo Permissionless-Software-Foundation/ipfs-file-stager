@@ -433,8 +433,10 @@ class IpfsUseCases {
   //      CID from the IPFS network; covers aged-out staged files).
   //   3. Lighthouse gateway: GET {lighthouseGatewayUrl}/ipfs/:cid.
   //
-  // A miss at every tier throws a 404. Upstream transport errors are propagated
-  // to the controller's handleError(). Returns { filename, readStream }.
+  // Every upstream failure at a proxy tier (non-2xx status, transport error,
+  // text/html SPA catch-all, non-stream body) is treated as a tier miss and
+  // falls through to the next tier. A miss at every tier throws a clean 404.
+  // Returns { filename, readStream }.
   async downloadFile (inObj = {}) {
     try {
       const { cid, name } = inObj
@@ -576,8 +578,8 @@ class IpfsUseCases {
 
   // Tier 2: stream the CID from the pin-service
   // (GET {pinServiceUrl}/ipfs/download-cid/:cid), which fetches ANY CID from
-  // the IPFS network. Returns null on a 404 or a 200 + text/html SPA catch-all
-  // page (miss); other upstream errors propagate to the caller.
+  // the IPFS network. Any upstream failure is a tier miss (returns null) so
+  // the caller falls through to the next tier.
   async _tryPinServiceDownload ({ cid, filename }) {
     const base = this.config?.pinServiceUrl
       ? String(this.config.pinServiceUrl).replace(/\/+$/, '')
@@ -593,16 +595,20 @@ class IpfsUseCases {
         timeout: DOWNLOAD_PROXY_TIMEOUT_MS
       })
     } catch (err) {
-      if (err?.response?.status === 404) {
-        console.log(`[download] pin-service miss for ${cid} (404)`)
-        return null
-      }
-      throw err
+      const status = err?.response?.status
+      console.log(`[download] pin-service error for ${cid} (${status || err?.code || 'error'}) — skipping tier`)
+      return null
     }
 
-    if (response?.status === 404) return null
+    // Any non-2xx status is a tier miss.
+    const status = response?.status
+    if (!(status >= 200 && status < 300)) {
+      console.log(`[download] pin-service miss for ${cid} (${status})`)
+      return null
+    }
     if (!response || !response.data) {
-      throw new Error(`pin-service returned no content for CID ${cid}`)
+      console.log(`[download] pin-service returned no content for ${cid} — skipping tier`)
+      return null
     }
 
     // This route serves binary file bytes; the pin-service download endpoint
@@ -618,18 +624,18 @@ class IpfsUseCases {
     }
 
     // Guard stream-ness: a non-stream body (e.g. a buffered string/object) must
-    // never be handed back as a readStream.
+    // never be handed back as a readStream. Treat it as a tier miss.
     if (typeof response.data.on !== 'function') {
-      throw new Error(`pin-service returned a non-stream body for CID ${cid}`)
+      console.log(`[download] pin-service returned a non-stream body for ${cid} — skipping tier`)
+      return null
     }
 
     return { filename, readStream: response.data }
   }
 
   // Tier 3: stream the CID from the Lighthouse gateway
-  // (GET {lighthouseGatewayUrl}/ipfs/:cid). Returns null on a 404 or a
-  // 200 + text/html SPA catch-all page (miss); other upstream errors propagate
-  // to the caller.
+  // (GET {lighthouseGatewayUrl}/ipfs/:cid). Any upstream failure is a tier miss
+  // (returns null); when every tier misses, downloadFile throws a clean 404.
   async _tryLighthouseDownload ({ cid, filename }) {
     const configured = this.config?.lighthouseGatewayUrl
       ? String(this.config.lighthouseGatewayUrl)
@@ -645,16 +651,20 @@ class IpfsUseCases {
         timeout: DOWNLOAD_PROXY_TIMEOUT_MS
       })
     } catch (err) {
-      if (err?.response?.status === 404) {
-        console.log(`[download] Lighthouse gateway miss for ${cid} (404)`)
-        return null
-      }
-      throw err
+      const status = err?.response?.status
+      console.log(`[download] Lighthouse gateway error for ${cid} (${status || err?.code || 'error'}) — skipping tier`)
+      return null
     }
 
-    if (response?.status === 404) return null
+    // Any non-2xx status is a tier miss.
+    const status = response?.status
+    if (!(status >= 200 && status < 300)) {
+      console.log(`[download] Lighthouse gateway miss for ${cid} (${status})`)
+      return null
+    }
     if (!response || !response.data) {
-      throw new Error(`Lighthouse gateway returned no content for CID ${cid}`)
+      console.log(`[download] Lighthouse gateway returned no content for ${cid} — skipping tier`)
+      return null
     }
 
     // This route serves binary file bytes; the Lighthouse gateway download
@@ -669,9 +679,10 @@ class IpfsUseCases {
     }
 
     // Guard stream-ness: a non-stream body (e.g. a buffered string/object) must
-    // never be handed back as a readStream.
+    // never be handed back as a readStream. Treat it as a tier miss.
     if (typeof response.data.on !== 'function') {
-      throw new Error(`Lighthouse gateway returned a non-stream body for CID ${cid}`)
+      console.log(`[download] Lighthouse gateway returned a non-stream body for ${cid} — skipping tier`)
+      return null
     }
 
     return { filename, readStream: response.data }

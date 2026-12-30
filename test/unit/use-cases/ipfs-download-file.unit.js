@@ -30,6 +30,12 @@ function notFoundError () {
   return err
 }
 
+function upstreamError (status, message) {
+  const err = new Error(message || `Request failed with status code ${status}`)
+  err.response = { status }
+  return err
+}
+
 function makeHelia ({ ls, cat, has } = {}) {
   const helia = {
     fs: {
@@ -218,20 +224,47 @@ describe('#ipfs-use-case downloadFile', () => {
       assert.equal(opts.timeout, 30000)
     })
 
-    it('propagates a non-404 upstream error without trying Lighthouse', async () => {
+    it('treats a pin-service 403 as a miss and falls through to Lighthouse', async () => {
       const uut = makeUut(makeHelia())
-      const upstreamErr = new Error('pin-service exploded')
-      upstreamErr.response = { status: 500 }
-      const getStub = sandbox.stub(uut.axios, 'get').rejects(upstreamErr)
+      const lhStream = Readable.from([Buffer.from('lh fallback bytes')])
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().rejects(upstreamError(403))
+      getStub.onSecondCall().resolves({ status: 200, data: lhStream })
 
-      try {
-        await uut.downloadFile({ cid: CIDV1 })
-        assert.fail('Unexpected result')
-      } catch (err) {
-        assert.equal(err.message, 'pin-service exploded')
-        assert.isTrue(getStub.calledOnce)
-        assert.equal(getStub.firstCall.args[0], `${PIN_URL}/ipfs/download-cid/${CIDV1}`)
-      }
+      const result = await uut.downloadFile({ cid: CIDV1 })
+
+      assert.strictEqual(result.readStream, lhStream)
+      assert.equal(getStub.callCount, 2)
+      assert.equal(getStub.firstCall.args[0], `${PIN_URL}/ipfs/download-cid/${CIDV1}`)
+      assert.equal(getStub.secondCall.args[0], `${LIGHTHOUSE_URL}/ipfs/${CIDV1}`)
+      assert.equal((await streamToBuffer(result.readStream)).toString(), 'lh fallback bytes')
+    })
+
+    it('treats a pin-service 500 as a miss and falls through to Lighthouse', async () => {
+      const uut = makeUut(makeHelia())
+      const lhStream = Readable.from([Buffer.from('after 500')])
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().rejects(upstreamError(500, 'pin-service exploded'))
+      getStub.onSecondCall().resolves({ status: 200, data: lhStream })
+
+      const result = await uut.downloadFile({ cid: CIDV1 })
+
+      assert.strictEqual(result.readStream, lhStream)
+      assert.equal(getStub.callCount, 2)
+      assert.equal(getStub.secondCall.args[0], `${LIGHTHOUSE_URL}/ipfs/${CIDV1}`)
+    })
+
+    it('treats a resolved non-2xx status from the pin-service as a miss', async () => {
+      const uut = makeUut(makeHelia())
+      const lhStream = Readable.from([Buffer.from('lh after 403 status')])
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().resolves({ status: 403, data: null })
+      getStub.onSecondCall().resolves({ status: 200, data: lhStream })
+
+      const result = await uut.downloadFile({ cid: CIDV1 })
+
+      assert.strictEqual(result.readStream, lhStream)
+      assert.equal(getStub.callCount, 2)
     })
 
     it('treats a 200 + text/html SPA catch-all page as a miss and falls through to Lighthouse', async () => {
@@ -275,22 +308,21 @@ describe('#ipfs-use-case downloadFile', () => {
       }
     })
 
-    it('throws when the pin-service returns a non-stream body', async () => {
+    it('treats a non-stream pin-service body as a miss and falls through to Lighthouse', async () => {
       const uut = makeUut(makeHelia())
-      const getStub = sandbox.stub(uut.axios, 'get').resolves({
+      const lhStream = Readable.from([Buffer.from('lh after non-stream')])
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().resolves({
         status: 200,
         headers: { 'content-type': 'application/octet-stream' },
         data: 'a buffered string, not a stream'
       })
+      getStub.onSecondCall().resolves({ status: 200, data: lhStream })
 
-      try {
-        await uut.downloadFile({ cid: CIDV1 })
-        assert.fail('Unexpected result')
-      } catch (err) {
-        assert.include(err.message, 'pin-service')
-        assert.include(err.message, 'non-stream')
-        assert.isTrue(getStub.calledOnce)
-      }
+      const result = await uut.downloadFile({ cid: CIDV1 })
+
+      assert.strictEqual(result.readStream, lhStream)
+      assert.equal(getStub.callCount, 2)
     })
   })
 
@@ -342,7 +374,24 @@ describe('#ipfs-use-case downloadFile', () => {
       assert.equal(getStub.secondCall.args[0], `https://lh.example.com/ipfs/${CIDV1}`)
     })
 
-    it('propagates a non-404 Lighthouse error', async () => {
+    it('treats a Lighthouse 403 as a miss and yields a clean 404 (no propagation)', async () => {
+      const uut = makeUut(makeHelia())
+      const getStub = sandbox.stub(uut.axios, 'get')
+      getStub.onFirstCall().rejects(upstreamError(403))
+      getStub.onSecondCall().rejects(upstreamError(403))
+
+      try {
+        await uut.downloadFile({ cid: CIDV1 })
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, `No file found for CID ${CIDV1}`)
+        assert.notInclude(err.message, 'Request failed with status code')
+        assert.equal(getStub.callCount, 2)
+      }
+    })
+
+    it('treats a non-404 Lighthouse error as a miss (clean 404 overall)', async () => {
       const uut = makeUut(makeHelia())
       const lhErr = new Error('gateway timeout')
       lhErr.response = { status: 504 }
@@ -354,7 +403,8 @@ describe('#ipfs-use-case downloadFile', () => {
         await uut.downloadFile({ cid: CIDV1 })
         assert.fail('Unexpected result')
       } catch (err) {
-        assert.equal(err.message, 'gateway timeout')
+        assert.equal(err.status, 404)
+        assert.include(err.message, `No file found for CID ${CIDV1}`)
         assert.equal(getStub.callCount, 2)
       }
     })
@@ -379,7 +429,7 @@ describe('#ipfs-use-case downloadFile', () => {
       }
     })
 
-    it('throws when the Lighthouse gateway returns a non-stream body', async () => {
+    it('treats a non-stream Lighthouse body as a miss (clean 404 overall)', async () => {
       const uut = makeUut(makeHelia())
       const getStub = sandbox.stub(uut.axios, 'get')
       getStub.onFirstCall().rejects(notFoundError())
@@ -393,8 +443,8 @@ describe('#ipfs-use-case downloadFile', () => {
         await uut.downloadFile({ cid: CIDV1 })
         assert.fail('Unexpected result')
       } catch (err) {
-        assert.include(err.message, 'Lighthouse')
-        assert.include(err.message, 'non-stream')
+        assert.equal(err.status, 404)
+        assert.include(err.message, `No file found for CID ${CIDV1}`)
         assert.equal(getStub.callCount, 2)
       }
     })
