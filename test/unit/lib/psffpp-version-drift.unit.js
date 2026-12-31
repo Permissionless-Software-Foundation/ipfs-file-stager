@@ -7,8 +7,8 @@
       package.json without reinstalling (npm ci / npm install) leaves the old
       copy in node_modules, so the code keeps running the old fee schedule.
     - psffpp 1.7.0 exports MIN_PAYMENT_SATS (PS010 §3 flat 4,000-sat floor) and
-      applies it inside requiredSatsBCH(). The floor binds for every file below
-      701,754 bytes at 5,700 sats/MB.
+      applies it inside requiredSatsBCH(). The floor binds for every file at or
+      below 701,754 bytes at 5,700 sats/MB.
 
   These tests fail loudly if the installed library is older than declared or
   if a future release drifts the floor.

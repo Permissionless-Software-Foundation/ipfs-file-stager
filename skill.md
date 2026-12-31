@@ -62,7 +62,7 @@ stager pays the pin service (council-set `satsPerMb`; 5,700 sats/MB at the
 sats = max( ceil(bytes / 1e6 * satsPerMb), 4000 )
 ```
 
-That 4,000-sat minimum payment binds for every file below 701,754 bytes
+That 4,000-sat minimum payment binds for every file at or below 701,754 bytes
 (4,000 × 1e6 / 5,700 at 5,700 sats/MB).
 
 **USDC (x402) price — $0.02 per MB, pro-rated by bytes**, with a 0.01 USDC minimum
@@ -93,7 +93,7 @@ the quoted USDC column is unchanged. Re-measure after any pricing change._
 **What you pay vs what the pin costs (disclosed, not discovered):** **we charge about
 1.92× what the pin costs at and above ~0.7 MB, and ~1.37× on small files where the
 $0.01 USDC minimum applies.** The PS010 BCH fee is a flat 4,000-sat minimum payment
-for every file below 701,754 bytes, so a small pin costs ~$0.0073 at $182.6/BCH and
+for every file at or below 701,754 bytes, so a small pin costs ~$0.0073 at $182.6/BCH and
 the $0.01 minimum is ~1.37× that — the price of a call, not of the bytes. At today's
 BCH rate the pin is about half of what you pay on larger files; small-file quotes
 start lifting above the $0.01 minimum once the 4,000-sat cost cover (× 1.1 buffer)
@@ -112,8 +112,8 @@ does not).
 
 **At exactly half a megabyte (500,000 B) the USDC meter and the 0.01 USDC minimum
 coincide (10,000 atomic) — neither binds.** First size where the USDC meter actually
-binds: 500,001 B. On the BCH side the quote is a flat 4,000 sats for every size below
-701,754 B and meters at 5,700 sats/MB above it; the USDC quote does not change when
+binds: 500,001 B. On the BCH side the quote is a flat 4,000 sats for every size at or
+below 701,754 B, and meters at 5,700 sats/MB above it; the USDC quote does not change when
 the floor engages because the 4,000-sat cost cover (~$0.008 at $182.6) is still below
 the $0.01 minimum.
 
