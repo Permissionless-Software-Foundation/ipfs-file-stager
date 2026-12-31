@@ -4,10 +4,11 @@
 
   Copy is the approved receipt-led landing variant. Locked copy lines are
   taken verbatim from marketing/brain/prices.md (COPY LINES LOCKED, 12-24):
-  rails are never mixed in one sentence, and the landing copy makes no
-  same-host-fetch claim. (The rendered copy predates the free thin-proxy
-  download route GET /ipfs/download/:cid[/:name] in the /ipfs controller;
-  updating the landing copy itself is deferred to the MKT-027 follow-up.)
+  rails are never mixed in one sentence. The same-host retrieval bullet now
+  reflects the live free thin-proxy download route GET /ipfs/download/:cid[/:name]
+  (live on the production money host 2026-12-30, two-party byte-exact verified;
+  stager PRs #79/#80). This supersedes the earlier deferral to the MKT-027
+  follow-up, which predated the route.
 
   The 'BCH payment file hosting' definition section and the 'Honest caveats'
   section mirror the npm package README (psffpp-x402-mcp) specificity, per the
@@ -47,6 +48,7 @@ a { color: #0b5cad; }
 <li>One POST returns a 402 with a USDC price; retry with a signed payment and the file is pinned. No account, no API key, no card.</li>
 <li>The receipt is a BCH claim transaction with your payment txid inside — verifiable in any block explorer, forever.</li>
 <li>Files pinned by Lighthouse-enabled operators are mirrored to Lighthouse and retrievable at <code>gateway.lighthouse.storage/ipfs/&lt;cid&gt;</code>; retrieval may require a Lighthouse plan from some networks. Verify the claim on a block explorer regardless.</li>
+<li>Files are retrievable same-host at <code>GET /ipfs/download/&lt;cid&gt;</code> — a free thin proxy across the stager's storage tiers; a clean 404 means no tier holds the CID.</li>
 <li><strong>x402 (USDC on Base):</strong> one cent minimum, two cents per megabyte above half a megabyte (priced per epoch by a 2-of-3 council). <strong>BCH direct:</strong> 5,700 sats per MB, 4,000-sat floor.</li>
 </ul>
 <p>Read the 60-second agent skill — one curl, no account: <a href="https://file-hosting.cashstack.nl/skill.md"><code>https://file-hosting.cashstack.nl/skill.md</code></a></p>

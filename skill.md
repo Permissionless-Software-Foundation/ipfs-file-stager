@@ -33,7 +33,8 @@ asking us.
 ## ⚠️ Read this first: uploading publishes the file
 
 **`POST /ipfs/upload` publishes the bytes BEFORE any payment.** The moment upload
-returns a CID, the file is retrievable (`GET https://free-bch.fullstack.cash/ipfs/download/<cid>`, plus any IPFS
+returns a CID, the file is retrievable (`GET https://file-hosting.cashstack.nl/ipfs/download/<cid>` same-host, free
+and unauthenticated; or the alternate consumer instance `GET https://free-bch.fullstack.cash/ipfs/download/<cid>`; plus any IPFS
 gateway). Payment buys **pinning** (durable replication + on-chain claim), not
 confidentiality. **Uploads are irreversible**: content-addressed and cached by
 gateways — deleting your copy does not unpublish it. Never upload secrets, keys, or
@@ -225,8 +226,12 @@ Take the claim above (`0b0cb3f1be1147933deee62630df47cf08f82263a6cbbd7565a5a5c0e
 receipt proves the **claim and its term**. Three separate checks:
 
 - **Claim for term** — the claim tx above (on-chain, permanent record).
-- **Fetch for availability** — `GET https://free-bch.fullstack.cash/ipfs/download/<cid>`
-  (consumer instance, or any IPFS gateway) returns the bytes. This proves retrievability
+- **Fetch for availability** — `GET https://file-hosting.cashstack.nl/ipfs/download/<cid>`
+  (same host — a free, unauthenticated thin proxy that streams from the first storage tier
+  holding the CID; optional `/<name>` suffix for the attachment filename; no payment header
+  required) or the alternate consumer instance `GET https://free-bch.fullstack.cash/ipfs/download/<cid>`,
+  or any IPFS gateway, returns the bytes. A clean `404` means no tier could serve the CID.
+  This proves retrievability
   from *that* endpoint, not durability — the staging node can serve the bytes before any
   pin exists.
 - **sha256 for integrity** — hash the fetched bytes and compare with the sha256 of what

@@ -106,10 +106,17 @@ describe('#Landing REST API', () => {
       assert.include(ctx.body, '/.well-known/x402')
     })
 
-    it('should not claim same-host fetch or durability guarantees', () => {
+    it('should state same-host retrieval without claiming durability guarantees', () => {
       uut.getLandingPage(ctx)
 
-      assert.notInclude(ctx.body.toLowerCase(), 'download')
+      // Same-host retrieval is live (free thin-proxy download route, 2026-12-30
+      // two-party byte-exact verified; stager PRs #79/#80).
+      assert.include(
+        ctx.body,
+        'Files are retrievable same-host at <code>GET /ipfs/download/&lt;cid&gt;</code> — a free thin proxy across the stager\'s storage tiers; a clean 404 means no tier holds the CID.'
+      )
+
+      // Retrieval copy must not overclaim durability or make price comparisons.
       assert.notInclude(ctx.body.toLowerCase(), '100% mirrored')
       assert.notInclude(ctx.body.toLowerCase(), 'pin and fetch')
       assert.notInclude(ctx.body.toLowerCase(), 'cheaper than')
