@@ -102,6 +102,7 @@ export class SettlementLedger {
     this.checkPayment = this.checkPayment.bind(this)
     this.getRecord = this.getRecord.bind(this)
     this.findByCid = this.findByCid.bind(this)
+    this.findByPaymentTxid = this.findByPaymentTxid.bind(this)
     this.findClaimByCid = this.findClaimByCid.bind(this)
     this.markClaimPending = this.markClaimPending.bind(this)
     this.markSettled = this.markSettled.bind(this)
@@ -201,6 +202,17 @@ export class SettlementLedger {
 
     const query = { ...(filter || {}), cid }
     return model.find(query)
+  }
+
+  // All ledger records that carry this BCH payment txid. Used by the public
+  // pin-by-payment receipt lookup (GET /ipfs/pin-by-payment/:txid): a payment
+  // the stager broadcast itself always has a ledger record linking the BCH
+  // payment txid to the CID it funded.
+  async findByPaymentTxid (paymentTxid) {
+    const model = this._requireModel()
+    if (!paymentTxid || typeof paymentTxid !== 'string') return []
+
+    return model.find({ paymentTxid })
   }
 
   // Newest funded (has a paymentTxid) record for a CID, across all funded

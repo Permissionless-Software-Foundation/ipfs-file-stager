@@ -45,6 +45,7 @@ class IpfsRESTControllerLib {
     this.createPinClaim = this.createPinClaim.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
     this.getClaimStatus = this.getClaimStatus.bind(this)
+    this.pinByPayment = this.pinByPayment.bind(this)
     this.getBchCost = this.getBchCost.bind(this)
   }
 
@@ -646,6 +647,177 @@ class IpfsRESTControllerLib {
     } catch (err) {
       wlogger.error('Error in ipfs/controller.js/getClaimStatus(): ', err)
       this.handleError(ctx, err)
+    }
+  }
+
+  /**
+   * @api {get} /ipfs/pin-by-payment/:txid Get the pin(s) backed by a payment txid
+   * @apiPermission public
+   * @apiName PinByPayment
+   * @apiGroup REST IPFS
+   *
+   * @apiDescription Public, no-auth, idempotent receipt lookup for the PSFFPP
+   * verifiability loop. Given the BCH payment txid of a pin, returns the
+   * payment plus the pin record(s) it backed. A pin claim's OP_RETURN payload
+   * is `00510000 ‖ payment-txid ‖ CID`, so the payment txid is the receipt key
+   * that links a payment to the pin(s) it bought. One payment can back more
+   * than one pin, hence the `pins` array (F9).
+   *
+   * The txid is trimmed and lowercased before validation, so a checksum-less
+   * uppercase txid resolves too. Internal bookkeeping and the raw payment/claim
+   * TX objects are never included.
+   *
+   * A payment that is observable on-chain but whose pin claim has not been
+   * recorded/validated yet (a very recent payment, or an async x402 claim still
+   * in flight) returns **202** with a `Retry-After` header (seconds); repeat the
+   * request after that delay. Once the pin record exists the same request
+   * returns **200**. A txid that no pin claim is backed by returns **404** with
+   * the distinct code `PAYMENT_NOT_FOUND`.
+   *
+   * @apiParam {String} txid 64-character hex BCH payment txid (required)
+   *
+   * @apiExample Example usage:
+   * curl -H "Content-Type: application/json" -X GET localhost:5040/ipfs/pin-by-payment/be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c
+   *
+   * @apiSuccess {Number} schemaVersion Document schema version (always 1)
+   * @apiSuccess {Object} payment The payment that funded the pin(s)
+   * @apiSuccess {String} payment.paymentTxid The BCH payment txid
+   * @apiSuccess {String} payment.proofOfBurnTxid Same value (frozen wire/DB key)
+   * @apiSuccess {String} payment.rail Payment rail (always `bch`)
+   * @apiSuccess {String} payment.asset Payment asset (always `BCH`)
+   * @apiSuccess {Number} payment.satsPaid Sats validated by the pin-service
+   * @apiSuccess {Number} payment.paid Alias of satsPaid
+   * @apiSuccess {Number} payment.amount Alias of satsPaid
+   * @apiSuccess {String} payment.payoutAddress Address the payment was validated against
+   * @apiSuccess {String} payment.paymentKind Payment kind recorded by the pin-service
+   * @apiSuccess {Boolean} payment.confirmed Whether the payment tx is mined
+   * @apiSuccess {Number} payment.blockHeight Block height of the payment tx
+   * @apiSuccess {Number} payment.blockTime Block time (unix seconds) of the payment tx
+   * @apiSuccess {Object[]} pins Pin records backed by this payment txid
+   * @apiSuccess {String} pins[].cid CID of the pinned file
+   * @apiSuccess {String} pins[].filename Filename recorded in the claim
+   * @apiSuccess {String} pins[].claimTxid TXID of the Pin Claim transaction
+   * @apiSuccess {String} pins[].pinStatus pinned | awaiting-pin | pending | rejected
+   * @apiSuccess {Boolean} pins[].dataPinned Whether the bytes are pinned locally
+   * @apiSuccess {Boolean} pins[].pinned Alias of dataPinned
+   * @apiSuccess {Number} pins[].satsPaid Alias of payment.satsPaid
+   * @apiSuccess {Number} pins[].paid Alias of satsPaid
+   *
+   * @apiSuccessExample {json} Success-Response:
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "schemaVersion": 1,
+   *       "success": true,
+   *       "payment": {
+   *         "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *         "proofOfBurnTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *         "rail": "bch",
+   *         "asset": "BCH",
+   *         "satsPaid": 4000,
+   *         "paid": 4000,
+   *         "amount": 4000,
+   *         "payoutAddress": "bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr",
+   *         "paymentKind": "bch-payment",
+   *         "confirmed": true,
+   *         "blockHeight": 980165
+   *       },
+   *       "pins": [
+   *         {
+   *           "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *           "proofOfBurnTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *           "cid": "bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44",
+   *           "filename": "test.txt",
+   *           "claimTxid": "6f3c9d2e4a1b8c7d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5",
+   *           "pinStatus": "pinned",
+   *           "validClaim": true,
+   *           "dataPinned": true,
+   *           "pinned": true,
+   *           "satsPaid": 4000,
+   *           "paid": 4000,
+   *           "recordTime": 1796338944000,
+   *           "recordedAt": "2026-12-04T03:02:24.000Z"
+   *         }
+   *       ]
+   *     }
+   *
+   * @apiSuccessExample {json} Claim-Pending-Response:
+   *     HTTP/1.1 202 Accepted
+   *     Retry-After: 15
+   *     {
+   *       "schemaVersion": 1,
+   *       "success": true,
+   *       "claimPending": true,
+   *       "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *       "retryAfter": 15,
+   *       "payment": {
+   *         "paymentTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *         "proofOfBurnTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c",
+   *         "rail": "bch",
+   *         "asset": "BCH",
+   *         "confirmed": false
+   *       },
+   *       "pins": []
+   *     }
+   *
+   * @apiError UnprocessableEntity txid is not a 64-character hex string
+   * @apiError NotFound PAYMENT_NOT_FOUND: no pin claim is backed by this payment txid
+   * @apiError InternalServerError Unexpected server error
+   *
+   * @apiErrorExample {json} Error-Response:
+   *     HTTP/1.1 404 Not Found
+   *     {
+   *       "success": false,
+   *       "status": "PAYMENT_NOT_FOUND",
+   *       "message": "No pin claim is backed by payment txid be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c."
+   *     }
+   */
+  // Look up the payment + pin record(s) backed by a BCH payment txid.
+  //
+  // This deliberately does not use handleError(): that defaults every unstamped
+  // error to 422, which would report an unreachable pin-service or chain
+  // indexer as "your txid is unprocessable". Errors are returned as JSON
+  // objects so a `curl | jq` client never has to special-case an error body.
+  async pinByPayment (ctx) {
+    try {
+      const { txid } = ctx.params || {}
+
+      const result = await this.useCases.ipfs.getPinByPayment({ txid })
+
+      // Async/pending claim: 202 + Retry-After so a payer can poll. Set the
+      // status before the body (Koa's body setter assigns 200 unless an
+      // explicit status was set first).
+      if (result && result.claimPending === true) {
+        ctx.status = 202
+        ctx.set('Retry-After', String(result.retryAfter || 15))
+      }
+
+      ctx.body = result
+    } catch (err) {
+      wlogger.error('Error in ipfs/controller.js/pinByPayment():', err)
+
+      const status = err.status === 404 || err.status === 422 ? err.status : 500
+
+      ctx.status = status
+
+      if (status === 404) {
+        // Distinct machine code: no pin claim is backed by this txid.
+        ctx.body = {
+          success: false,
+          status: err.code || 'PAYMENT_NOT_FOUND',
+          message: err.message
+        }
+      } else {
+        const errorName = {
+          422: 'Unprocessable Entity',
+          500: 'Internal Server Error'
+        }
+        ctx.body = {
+          success: false,
+          status,
+          error: errorName[status],
+          message: err.message
+        }
+      }
     }
   }
 
