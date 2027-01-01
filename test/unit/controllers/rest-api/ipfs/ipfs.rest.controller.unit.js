@@ -539,6 +539,91 @@ describe('#IPFS REST API', () => {
     })
   })
 
+  describe('#pinByPayment', () => {
+    const TXID = 'be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c'
+
+    it('should return 200 with the payment + pins document', async () => {
+      ctx.params = { txid: TXID }
+      const payload = {
+        schemaVersion: 1,
+        success: true,
+        payment: { paymentTxid: TXID },
+        pins: [{ cid: 'bafy', pinStatus: 'pinned' }]
+      }
+      const stub = sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').resolves(payload)
+
+      await uut.pinByPayment(ctx)
+
+      assert.isTrue(stub.calledOnceWith({ txid: TXID }))
+      assert.equal(ctx.status, 200)
+      assert.deepEqual(ctx.body, payload)
+    })
+
+    it('should return 202 + Retry-After when the claim is still pending', async () => {
+      ctx.params = { txid: TXID }
+      const payload = {
+        schemaVersion: 1,
+        success: true,
+        claimPending: true,
+        paymentTxid: TXID,
+        retryAfter: 15,
+        payment: { paymentTxid: TXID },
+        pins: []
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').resolves(payload)
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 202)
+      assert.equal(ctx.response.get('Retry-After'), '15')
+      assert.isTrue(ctx.body.claimPending)
+    })
+
+    it('should return 404 with the PAYMENT_NOT_FOUND code when nothing backs the txid', async () => {
+      ctx.params = { txid: TXID }
+      const err404 = new Error(`No pin claim is backed by payment txid ${TXID}.`)
+      err404.status = 404
+      err404.code = 'PAYMENT_NOT_FOUND'
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(err404)
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 404)
+      assert.deepEqual(ctx.body, {
+        success: false,
+        status: 'PAYMENT_NOT_FOUND',
+        message: `No pin claim is backed by payment txid ${TXID}.`
+      })
+    })
+
+    it('should return 422 for a malformed txid', async () => {
+      ctx.params = { txid: 'not-a-txid' }
+      const err422 = new Error('txid must be a 64-character hex transaction ID.')
+      err422.status = 422
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(err422)
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 422)
+      assert.isFalse(ctx.body.success)
+      assert.equal(ctx.body.status, 422)
+      assert.equal(ctx.body.error, 'Unprocessable Entity')
+      assert.include(ctx.body.message, '64-character hex')
+    })
+
+    it('should return 500 for an unexpected error (not 422)', async () => {
+      ctx.params = { txid: TXID }
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(new Error('indexer down'))
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 500)
+      assert.isFalse(ctx.body.success)
+      assert.equal(ctx.body.status, 500)
+      assert.include(ctx.body.message, 'indexer down')
+    })
+  })
+
   describe('#downloadFile', () => {
     const VALID_CID = 'bafybeifx7yeb55armcsxwwitkymga5xf53dxiarykms3ygqic223w5sk3m'
 

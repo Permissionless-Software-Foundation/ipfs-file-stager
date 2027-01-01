@@ -196,6 +196,7 @@ const localdb = {
           }
         }
         if (query.cid && rec.cid !== query.cid) continue
+        if (query.paymentTxid && rec.paymentTxid !== query.paymentTxid) continue
         out.push(this._clone(rec))
       }
       return out

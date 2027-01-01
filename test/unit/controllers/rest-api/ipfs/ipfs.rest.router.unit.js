@@ -85,6 +85,16 @@ describe('#IPFS-REST-Router', () => {
       assert.isOk(layer, 'claim-status route must be registered')
     })
 
+    it('should register GET /ipfs/pin-by-payment/:txid', () => {
+      const app = { use: () => {} }
+      uut.attach(app)
+
+      const layer = uut.router.stack.find(
+        l => l.path === '/ipfs/pin-by-payment/:txid' && l.methods.includes('GET')
+      )
+      assert.isOk(layer, 'pin-by-payment route must be registered')
+    })
+
     it('should register the free download routes', () => {
       const app = { use: () => {} }
       uut.attach(app)
