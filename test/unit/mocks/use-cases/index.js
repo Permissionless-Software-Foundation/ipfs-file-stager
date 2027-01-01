@@ -93,6 +93,10 @@ class IpfsUseCaseMock {
   async getClaimStatus() {
     return null
   }
+
+  async getPinByPayment() {
+    return null
+  }
 }
 
 class UseCasesMock {

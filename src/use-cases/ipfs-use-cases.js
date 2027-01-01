@@ -32,6 +32,7 @@ import { getPaymentFacilitator } from '../lib/x402/facilitator-attribution.js'
 import { computeRequiredUsdcAtomic, minUsdcAtomic } from '../lib/x402/quote.js'
 import { defaultQuoteStore } from '../lib/x402/quote-store.js'
 import { isValidCid } from '../lib/cid-validation.js'
+import { derivePinStatus } from '../lib/pin-status.js'
 
 // Maximum file size accepted by the stager (same bound as upload()).
 const MAX_FILE_SIZE_BYTES = 100000000
@@ -51,6 +52,16 @@ const DEFAULT_CID_SIZES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 // the pin-status path matches) or gone. Overridable via
 // X402_PENDING_CLAIM_DEDUPE_TTL_MS / config.x402.pendingClaimDedupeTtlMs.
 const DEFAULT_PENDING_CLAIM_DEDUPE_TTL_MS = 2 * 60 * 60 * 1000
+
+// How long after a payment tx is observed on-chain (and before a pin record
+// backed by it exists) GET /ipfs/pin-by-payment/:txid keeps answering 202 +
+// Retry-After instead of 404 PAYMENT_NOT_FOUND. Covers the claim broadcast +
+// propagation + pin-service indexing lag (one BCH block is ~10 min). After the
+// window an unclaimed payment is a truthful 404: no claim backs that txid.
+const DEFAULT_PIN_BY_PAYMENT_PENDING_WINDOW_MS = 15 * 60 * 1000
+
+// Retry-After header value (seconds) for a 202 'claim still in flight' reply.
+const PIN_BY_PAYMENT_RETRY_AFTER_SECONDS = 15
 
 // Transient wallet errors thrown by minimal-slp-wallet BEFORE any transaction
 // is built or broadcast, when the wallet's UTXO store has no spendable BCH
@@ -123,6 +134,14 @@ class IpfsUseCases {
     this._createPinClaimBCHWithPrefetchedUtxos = this._createPinClaimBCHWithPrefetchedUtxos.bind(this)
     this.generatePinClaim = this.generatePinClaim.bind(this)
     this.getClaimStatus = this.getClaimStatus.bind(this)
+    this.getPinByPayment = this.getPinByPayment.bind(this)
+    this._pendingPaymentResult = this._pendingPaymentResult.bind(this)
+    this._findPinsByPaymentTxid = this._findPinsByPaymentTxid.bind(this)
+    this._getPinServicePinsByPayment = this._getPinServicePinsByPayment.bind(this)
+    this._findLedgerRecordsByPaymentTxid = this._findLedgerRecordsByPaymentTxid.bind(this)
+    this._formatPinRecord = this._formatPinRecord.bind(this)
+    this._formatPayment = this._formatPayment.bind(this)
+    this._isPaymentPending = this._isPaymentPending.bind(this)
     this._isAsyncClaimEnabled = this._isAsyncClaimEnabled.bind(this)
     this._getClaimRunner = this._getClaimRunner.bind(this)
     this._logPinClaimTiming = this._logPinClaimTiming.bind(this)
@@ -1207,6 +1226,343 @@ class IpfsUseCases {
     return null
   }
 
+  // Public, no-auth, idempotent receipt lookup for
+  // GET /ipfs/pin-by-payment/:txid: given a BCH payment txid, return the
+  // payment plus the pin record(s) it backed. A pin claim's OP_RETURN payload
+  // is `00510000 ‖ payment-txid ‖ CID`, so the payment txid is the receipt key
+  // that links the payment to the pin(s) it bought.
+  //
+  // Returns either:
+  //   { schemaVersion: 1, success: true, payment, pins: [...] }      (200)
+  //   { schemaVersion: 1, success: true, claimPending: true,
+  //     paymentTxid, retryAfter, payment, pins: [] }                 (202)
+  //
+  // Throws an error carrying err.status:
+  //   422 - txid is not a 64-character hex string
+  //   404 - PAYMENT_NOT_FOUND: no pin claim is backed by this txid
+  //   500 - unexpected chain lookup failure
+  async getPinByPayment (inObj = {}) {
+    const raw = inObj.txid
+
+    // BCH txids are hex and case-insensitive, so normalize before validating:
+    // a pasted UPPERCASE txid must resolve, and a trailing space must not 422.
+    const txid = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+
+    if (!txid) {
+      const err = new Error('txid is required.')
+      err.status = 422
+      throw err
+    }
+
+    if (!/^[0-9a-f]{64}$/.test(txid)) {
+      const err = new Error(
+        `txid must be a 64-character hex transaction ID. Received: "${raw}"`
+      )
+      err.status = 422
+      throw err
+    }
+
+    try {
+      // 1. Pin record(s) backed by this payment txid (pin-service route and/or
+      //    the stager's own settlement ledger -> pin-status).
+      const pins = await this._findPinsByPaymentTxid(txid)
+
+      // 2. Observe the payment transaction itself on chain (best effort: a pin
+      //    record is enough to answer 200, and the 202 path can be driven by
+      //    the ledger). A 'not found' lookup means the tx is not observable
+      //    (yet); a transport failure is propagated as a 500 below unless the
+      //    payment is already known from the pins or the ledger.
+      let txData = null
+      let txLookupFailed = null
+      try {
+        txData = await this._getPaymentTx({
+          paymentTxid: txid,
+          wallet: this.adapters.wallet.bchWallet
+        })
+      } catch (err) {
+        if (err.code === 'TX_NOT_FOUND') {
+          txData = null
+        } else {
+          txLookupFailed = err
+        }
+      }
+
+      if (pins.length > 0) {
+        return {
+          schemaVersion: 1,
+          success: true,
+          payment: this._formatPayment({ txid, txData, pin: pins[0] }),
+          pins
+        }
+      }
+
+      // 3. No pin record yet. A funded claim already recorded in the stager's
+      //    settlement ledger means claim processing is still in flight (the
+      //    async paid-pin-claim flow): 202 + Retry-After.
+      const ledgerRecords = await this._findLedgerRecordsByPaymentTxid(txid)
+      const inFlight = ledgerRecords.find(rec =>
+        rec && ['verify', 'claim_pending', 'settled'].includes(rec.status)
+      )
+      if (inFlight) {
+        return this._pendingPaymentResult({ txid, txData, ledgerRecord: inFlight })
+      }
+
+      if (txLookupFailed) throw txLookupFailed
+
+      // 4. Payment observed on chain and young enough that the claim may still
+      //    be broadcast/indexed: 202 + Retry-After.
+      if (txData && this._isPaymentPending({ txData })) {
+        return this._pendingPaymentResult({ txid, txData })
+      }
+
+      // 5. No claim is backed by this txid (unknown txid, or a payment whose
+      //    claim never materialized).
+      const err = new Error(`No pin claim is backed by payment txid ${txid}.`)
+      err.status = 404
+      err.code = 'PAYMENT_NOT_FOUND'
+      throw err
+    } catch (err) {
+      console.error('Error in ipfs-use-cases.js/getPinByPayment(): ', err)
+      throw err
+    }
+  }
+
+  // 'Claim still in flight' reply body for GET /ipfs/pin-by-payment/:txid. The
+  // controller turns claimPending:true into HTTP 202 + a Retry-After header.
+  _pendingPaymentResult ({ txid, txData, ledgerRecord }) {
+    const result = {
+      schemaVersion: 1,
+      success: true,
+      claimPending: true,
+      paymentTxid: txid,
+      retryAfter: PIN_BY_PAYMENT_RETRY_AFTER_SECONDS,
+      payment: this._formatPayment({ txid, txData }),
+      pins: []
+    }
+    if (ledgerRecord && ledgerRecord.cid) result.cid = ledgerRecord.cid
+    return result
+  }
+
+  // Collect the pin record(s) backed by a payment txid, deduped by CID.
+  // Sources, in order:
+  //   1. The pin-service's sibling route (GET /ipfs/pin-by-payment/:txid),
+  //      which is the authoritative pin record store (covers BCH-rail payments
+  //      the stager never saw).
+  //   2. The stager's settlement ledger (paymentTxid -> CID for payments the
+  //      stager funded itself) enriched with a pin-status read, so the lookup
+  //      still works against a pin-service that predates the by-payment route.
+  async _findPinsByPaymentTxid (txid) {
+    const pins = []
+    const seen = new Set()
+
+    const addPin = (record) => {
+      const formatted = this._formatPinRecord(record, txid)
+      if (!formatted) return
+      // Only accept a record that is actually linked to this payment txid.
+      if (formatted.paymentTxid !== txid) return
+      if (seen.has(formatted.cid)) return
+      seen.add(formatted.cid)
+      pins.push(formatted)
+    }
+
+    const serviceRecords = await this._getPinServicePinsByPayment(txid)
+    for (const record of serviceRecords) addPin(record)
+
+    const ledgerRecords = await this._findLedgerRecordsByPaymentTxid(txid)
+    for (const record of ledgerRecords) {
+      const cid = record && record.cid
+      if (!cid || seen.has(cid)) continue
+      const pinRecord = await this._getPinRecord(cid)
+      if (!pinRecord || typeof pinRecord !== 'object') continue
+      addPin({ ...pinRecord, cid: pinRecord.cid || cid })
+    }
+
+    return pins
+  }
+
+  // Fetch the pin record(s) backed by a payment txid from the pin-service's
+  // sibling route GET {pinServiceUrl}/ipfs/pin-by-payment/:txid. The live
+  // pin-service returns a single-pin document (schemaVersion 1); a `pins`
+  // array is also accepted so this extends a multi-pin provider.
+  //
+  // Fail-open: a 404 (no record, or an older pin-service without the route) or
+  // any other error returns [], so the ledger + chain sources can still answer.
+  async _getPinServicePinsByPayment (txid) {
+    if (!txid || typeof txid !== 'string') return []
+    if (!this.config.pinServiceUrl) return []
+
+    const base = String(this.config.pinServiceUrl).replace(/\/+$/, '')
+    const url = `${base}/ipfs/pin-by-payment/${encodeURIComponent(txid)}`
+
+    try {
+      const response = await this.axios.get(url, { timeout: 5000 })
+      const data = response && response.data
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return []
+
+      const records = Array.isArray(data.pins) ? data.pins : [data]
+      return records.filter(record => record && typeof record === 'object' && record.cid)
+    } catch (err) {
+      const status = err && err.response && err.response.status
+      if (status !== 404) {
+        console.error(`[pin-by-payment] pin-service lookup failed for ${txid}: ${err.message || err}`)
+      }
+      return []
+    }
+  }
+
+  // All settlement-ledger records that carry this BCH payment txid. Fail-open
+  // (empty list): the ledger is an x402 accounting aid, not the receipt
+  // authority, so a missing/unavailable ledger must not fail the lookup.
+  async _findLedgerRecordsByPaymentTxid (txid) {
+    const ledger = this.settlementLedger
+    if (!ledger || typeof ledger.findByPaymentTxid !== 'function') return []
+
+    try {
+      const records = await ledger.findByPaymentTxid(txid)
+      return Array.isArray(records) ? records : []
+    } catch (err) {
+      console.error(`[pin-by-payment] settlement ledger lookup failed for ${txid}: ${err.message || err}`)
+      return []
+    }
+  }
+
+  // Project a pin record for the public pin-by-payment document. Mirrors the
+  // pin-service _formatPinByPayment() projection: only the public fields are
+  // returned. The raw payment/claim TX objects (pobTxDetails, claimTxDetails)
+  // and the internal retry bookkeeping (downloadTries, nextRetryAt, ...) must
+  // never leak into a public verifiability document.
+  _formatPinRecord (pin, fallbackTxid) {
+    // A Mongoose document exposes its fields through toObject(); direct
+    // property access works either way, so accept both shapes.
+    const doc = pin && typeof pin.toObject === 'function' ? pin.toObject() : pin
+    if (!doc || typeof doc !== 'object') return null
+
+    const {
+      cid, filename, claimTxid, validClaim, dataPinned, satsPaid,
+      payoutAddress, paymentKind, address, fileSize, recordTime,
+      lighthouseStatus, lighthouseCid, downloadLink, viewLink,
+      registryTxid, epochValidFromHeight, epochSatsPerMb
+    } = doc
+
+    if (!cid || typeof cid !== 'string') return null
+
+    const paymentTxid = String(doc.paymentTxid || doc.proofOfBurnTxid || fallbackTxid || '').toLowerCase()
+
+    // PS010 §2.4: derive the label from dataPinned / validClaim only; a stored
+    // pinStatus key is never trusted.
+    const pinStatus = derivePinStatus({ dataPinned, validClaim })
+
+    const out = {
+      paymentTxid,
+      proofOfBurnTxid: paymentTxid,
+      cid,
+      pinStatus,
+      validClaim: validClaim === undefined ? null : validClaim,
+      dataPinned: Boolean(dataPinned),
+      pinned: Boolean(dataPinned)
+    }
+
+    if (filename !== undefined) out.filename = filename
+    if (claimTxid !== undefined) out.claimTxid = claimTxid
+    if (satsPaid !== undefined) {
+      out.satsPaid = satsPaid
+      out.paid = satsPaid
+    }
+    if (payoutAddress !== undefined) out.payoutAddress = payoutAddress
+    if (paymentKind !== undefined) out.paymentKind = paymentKind
+    if (address !== undefined) out.address = address
+    if (fileSize !== undefined) out.fileSize = fileSize
+    if (recordTime !== undefined) {
+      out.recordTime = recordTime
+      out.time = recordTime
+      const ms = Number(recordTime)
+      if (Number.isFinite(ms) && ms > 0) out.recordedAt = new Date(ms).toISOString()
+    }
+    if (lighthouseStatus !== undefined) out.lighthouseStatus = lighthouseStatus
+    if (lighthouseCid !== undefined) out.lighthouseCid = lighthouseCid
+    if (downloadLink !== undefined) out.downloadLink = downloadLink
+    if (viewLink !== undefined) out.viewLink = viewLink
+
+    // Registry-tier provenance. Omitted (not null/undefined) for Phase-1
+    // records so a client can test for presence.
+    if (registryTxid !== undefined && registryTxid !== null) out.registryTxid = registryTxid
+    if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) out.epochValidFromHeight = epochValidFromHeight
+    if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) out.epochSatsPerMb = epochSatsPerMb
+
+    return out
+  }
+
+  // Build the `payment` block of the pin-by-payment document: the reference
+  // document's payment fields (paymentTxid / proofOfBurnTxid / satsPaid / paid
+  // / payoutAddress / paymentKind / recordTime / recordedAt) plus the observed
+  // on-chain status of the payment transaction (rail, asset, confirmed,
+  // blockHeight, blockTime). The pin record's validated amount is the authority
+  // for satsPaid; nothing is re-derived from raw tx outputs (unit ambiguity).
+  _formatPayment ({ txid, txData, pin }) {
+    const payment = {
+      paymentTxid: txid,
+      proofOfBurnTxid: txid,
+      rail: 'bch',
+      asset: 'BCH'
+    }
+
+    if (pin) {
+      if (pin.satsPaid !== undefined && Number.isFinite(Number(pin.satsPaid))) {
+        payment.satsPaid = Number(pin.satsPaid)
+        payment.paid = payment.satsPaid
+        payment.amount = payment.satsPaid
+      }
+      if (pin.payoutAddress !== undefined) payment.payoutAddress = pin.payoutAddress
+      if (pin.paymentKind !== undefined) payment.paymentKind = pin.paymentKind
+      if (pin.recordTime !== undefined) {
+        payment.recordTime = pin.recordTime
+        if (pin.recordedAt !== undefined) payment.recordedAt = pin.recordedAt
+      }
+    }
+
+    if (txData && typeof txData === 'object') {
+      const height = Number(
+        txData.height ?? txData.blockHeight ?? txData.blockheight ?? txData.block_height
+      )
+      const confirmations = Number(txData.confirmations)
+      const confirmed =
+        (Number.isFinite(confirmations) && confirmations > 0) ||
+        (Number.isFinite(height) && height > 0)
+
+      payment.confirmed = confirmed
+      if (Number.isFinite(height) && height > 0) payment.blockHeight = height
+
+      const blockTime = Number(txData.time ?? txData.blocktime ?? txData.blockTime)
+      if (Number.isFinite(blockTime) && blockTime > 0) payment.blockTime = blockTime
+    } else if (pin) {
+      // A pin record only exists after the pin-service validated the claim,
+      // which requires the payment tx to be on chain.
+      payment.confirmed = true
+    }
+
+    return payment
+  }
+
+  // True when the payment has been observed but is young enough that the pin
+  // claim may still be in flight / not yet indexed by the pin-service.
+  _isPaymentPending ({ txData }) {
+    const info = txData || {}
+    const height = Number(info.height ?? info.blockHeight ?? info.blockheight ?? info.block_height)
+    const confirmations = Number(info.confirmations)
+    const hasBlock =
+      (Number.isFinite(height) && height > 0) ||
+      (Number.isFinite(confirmations) && confirmations > 0)
+
+    const timeSec = Number(info.time ?? info.blocktime ?? info.blockTime)
+    if (Number.isFinite(timeSec) && timeSec > 0) {
+      return (this.nowFn() - timeSec * 1000) < DEFAULT_PIN_BY_PAYMENT_PENDING_WINDOW_MS
+    }
+
+    // No timestamp: an unconfirmed tx is treated as fresh (observed in the
+    // mempool, not yet mined); a mined tx with no timestamp is treated as old.
+    return !hasBlock
+  }
+
   // Flag gate for the async paid-pin-claim flow. Env is read per call (so a
   // restart-only flip is enough and tests can toggle it); falls back to
   // config.x402.asyncClaimEnabled. Default on: set X402_ASYNC_CLAIM=false to
@@ -2174,7 +2530,9 @@ class IpfsUseCases {
     try {
       txData = await wallet.getTxData([paymentTxid])
     } catch (err) {
-      throw new Error(`Could not fetch payment TX ${paymentTxid}: ${err.message}`)
+      const lookupErr = new Error(`Could not fetch payment TX ${paymentTxid}: ${err.message}`)
+      lookupErr.code = 'TX_LOOKUP_FAILED'
+      throw lookupErr
     }
 
     // getTxData() returns an array; tolerate a single object too.
@@ -2183,7 +2541,9 @@ class IpfsUseCases {
     }
 
     if (!txData) {
-      throw new Error(`Payment TX ${paymentTxid} was not found on the blockchain.`)
+      const notFoundErr = new Error(`Payment TX ${paymentTxid} was not found on the blockchain.`)
+      notFoundErr.code = 'TX_NOT_FOUND'
+      throw notFoundErr
     }
 
     return txData

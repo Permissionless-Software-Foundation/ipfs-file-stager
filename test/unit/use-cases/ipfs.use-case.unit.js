@@ -1472,6 +1472,452 @@ describe('#ipfs-use-case', () => {
     })
   })
 
+  describe('#getPinByPayment', () => {
+    const CLAIM_TXID = 'ab'.repeat(32)
+    const RECORD_TIME = 1796338944000
+    const NOW_SEC = Math.floor(Date.now() / 1000)
+
+    // The projected single-pin document the pin-service sibling route returns.
+    const pinServiceDoc = {
+      schemaVersion: 1,
+      success: true,
+      paymentTxid: PAYMENT_TXID,
+      proofOfBurnTxid: PAYMENT_TXID,
+      cid: CID,
+      filename: 'test.txt',
+      claimTxid: CLAIM_TXID,
+      pinStatus: 'pinned',
+      validClaim: true,
+      dataPinned: true,
+      pinned: true,
+      satsPaid: 4000,
+      paid: 4000,
+      payoutAddress: PAYOUT_ADDRESS,
+      paymentKind: 'bch-payment',
+      recordTime: RECORD_TIME,
+      recordedAt: new Date(RECORD_TIME).toISOString()
+    }
+
+    // Raw pin-service pin-status record (includes internal fields that must
+    // never leak into the public document).
+    const rawPinRecord = {
+      proofOfBurnTxid: PAYMENT_TXID,
+      cid: CID,
+      filename: 'test.txt',
+      claimTxid: CLAIM_TXID,
+      pobTxDetails: { big: 'raw payment tx' },
+      claimTxDetails: { big: 'raw claim tx' },
+      paymentKind: 'bch-payment',
+      satsPaid: 4000,
+      payoutAddress: PAYOUT_ADDRESS,
+      validClaim: true,
+      dataPinned: true,
+      recordTime: RECORD_TIME,
+      downloadTries: 0,
+      nextRetryAt: 0,
+      claimTxids: [],
+      pobTxids: [],
+      tokensBurned: 0
+    }
+
+    const CONFIRMED_TX = {
+      txid: PAYMENT_TXID,
+      confirmations: 12,
+      height: 980165,
+      time: NOW_SEC - 3600
+    }
+
+    // A payment observed ~3 seconds ago, still unconfirmed (mempool).
+    const FRESH_TX = {
+      txid: PAYMENT_TXID,
+      confirmations: 0,
+      time: NOW_SEC - 3
+    }
+
+    function httpError (status) {
+      const err = new Error(`Request failed with status code ${status}`)
+      err.response = { status }
+      return err
+    }
+
+    // Stub the pin-service REST calls: /ipfs/pin-by-payment/:txid and
+    // /ipfs/pin-status/:cid.
+    function stubPinService (opts = {}) {
+      const {
+        byPayment = null,
+        byPaymentStatus = 200,
+        pinStatusByCid = {},
+        pinStatusStatus = 200
+      } = opts
+
+      return sandbox.stub(uut.axios, 'get').callsFake(async (url) => {
+        if (url.includes('/ipfs/pin-by-payment/')) {
+          if (byPaymentStatus !== 200) throw httpError(byPaymentStatus)
+          return { data: byPayment }
+        }
+        if (url.includes('/ipfs/pin-status/')) {
+          if (pinStatusStatus !== 200) throw httpError(pinStatusStatus)
+          const cid = decodeURIComponent(url.split('/ipfs/pin-status/')[1])
+          return { data: pinStatusByCid[cid] || null }
+        }
+        throw new Error(`unexpected axios url in test: ${url}`)
+      })
+    }
+
+    describe('txid validation (422)', () => {
+      const badTxids = [
+        undefined,
+        '',
+        '   ',
+        'not-a-txid',
+        'ab'.repeat(31), // 62 chars
+        'ab'.repeat(33), // 66 chars
+        'zz'.repeat(32), // non-hex
+        `0x${PAYMENT_TXID}` // 0x-prefixed is not 64 hex chars
+      ]
+
+      for (const bad of badTxids) {
+        it(`should reject ${JSON.stringify(bad)} with 422`, async () => {
+          try {
+            await uut.getPinByPayment({ txid: bad })
+            assert.fail('Unexpected code path')
+          } catch (err) {
+            assert.equal(err.status, 422)
+            assert.include(err.message, 'txid')
+          }
+        })
+      }
+
+      it('should not call the chain or pin-service for a malformed txid', async () => {
+        const getTxStub = sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData')
+        const getStub = sandbox.stub(uut.axios, 'get')
+
+        try {
+          await uut.getPinByPayment({ txid: 'nope' })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+        }
+
+        assert.isFalse(getTxStub.called)
+        assert.isFalse(getStub.called)
+      })
+    })
+
+    describe('claim-backed 200 (payment + pins array)', () => {
+      it('should return the payment and the pins array backed by the txid', async () => {
+        stubPinService({ byPayment: pinServiceDoc })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.equal(result.schemaVersion, 1)
+        assert.isTrue(result.success)
+
+        assert.equal(result.payment.paymentTxid, PAYMENT_TXID)
+        assert.equal(result.payment.proofOfBurnTxid, PAYMENT_TXID)
+        assert.equal(result.payment.rail, 'bch')
+        assert.equal(result.payment.asset, 'BCH')
+        assert.equal(result.payment.satsPaid, 4000)
+        assert.equal(result.payment.paid, 4000)
+        assert.equal(result.payment.amount, 4000)
+        assert.equal(result.payment.payoutAddress, PAYOUT_ADDRESS)
+        assert.equal(result.payment.paymentKind, 'bch-payment')
+        assert.isTrue(result.payment.confirmed)
+        assert.equal(result.payment.blockHeight, 980165)
+        assert.equal(result.payment.recordTime, RECORD_TIME)
+        assert.equal(result.payment.recordedAt, new Date(RECORD_TIME).toISOString())
+
+        assert.isArray(result.pins)
+        assert.lengthOf(result.pins, 1)
+        const pin = result.pins[0]
+        assert.equal(pin.cid, CID)
+        assert.equal(pin.filename, 'test.txt')
+        assert.equal(pin.claimTxid, CLAIM_TXID)
+        assert.equal(pin.pinStatus, 'pinned')
+        assert.isTrue(pin.validClaim)
+        assert.isTrue(pin.dataPinned)
+        assert.isTrue(pin.pinned)
+        assert.equal(pin.satsPaid, 4000)
+        assert.equal(pin.paid, 4000)
+      })
+
+      it('should be idempotent: repeated GETs return the same 200 document', async () => {
+        stubPinService({ byPayment: pinServiceDoc })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        const first = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+        const second = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.deepEqual(second, first)
+      })
+
+      it('should normalize an uppercase / whitespace-padded txid before lookup', async () => {
+        stubPinService({ byPayment: pinServiceDoc })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        const result = await uut.getPinByPayment({ txid: `  ${PAYMENT_TXID.toUpperCase()}  ` })
+
+        assert.equal(result.payment.paymentTxid, PAYMENT_TXID)
+        assert.lengthOf(result.pins, 1)
+      })
+
+      it('should still answer 200 from the pin record when the chain lookup is unavailable', async () => {
+        stubPinService({ byPayment: pinServiceDoc })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').rejects(new Error('indexer down'))
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.lengthOf(result.pins, 1)
+        assert.isTrue(result.payment.confirmed, 'a validated pin implies the payment is on chain')
+      })
+
+      it('should return multiple pins when one payment backs multiple CIDs (F9)', async () => {
+        const cidB = 'bafybeigetpinbypaymentmultipinbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        const ledgerCidA = 'bafybeigetpinbypaymentledgeraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        const ledgerCidB = 'bafybeigetpinbypaymentledgerbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+
+        // Provider returns one pin; the ledger adds two more CIDs for the same
+        // payment txid, read through pin-status.
+        stubPinService({
+          byPayment: { ...pinServiceDoc, cid: cidB },
+          pinStatusByCid: {
+            [ledgerCidA]: { ...rawPinRecord, cid: ledgerCidA, claimTxid: 'aa'.repeat(32) },
+            [ledgerCidB]: { ...rawPinRecord, cid: ledgerCidB, claimTxid: 'cc'.repeat(32) }
+          }
+        })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        await uut.settlementLedger.markSettled({
+          reference: 'multi-pin-a',
+          paymentTxid: PAYMENT_TXID,
+          claimTxid: 'aa'.repeat(32),
+          cid: ledgerCidA,
+          filename: 'a.txt'
+        })
+        await uut.settlementLedger.markSettled({
+          reference: 'multi-pin-b',
+          paymentTxid: PAYMENT_TXID,
+          claimTxid: 'cc'.repeat(32),
+          cid: ledgerCidB,
+          filename: 'b.txt'
+        })
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.lengthOf(result.pins, 3)
+        const cids = result.pins.map(p => p.cid)
+        assert.includeMembers(cids, [cidB, ledgerCidA, ledgerCidB])
+      })
+
+      it('should accept a pins array from the pin-service provider', async () => {
+        const cidB = 'bafybeigetpinbypaymentproviderarraybbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        stubPinService({
+          byPayment: {
+            schemaVersion: 1,
+            pins: [pinServiceDoc, { ...pinServiceDoc, cid: cidB, claimTxid: 'dd'.repeat(32) }]
+          }
+        })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.lengthOf(result.pins, 2)
+      })
+
+      it('should fall back to the ledger + pin-status when the pin-service has no by-payment route', async () => {
+        stubPinService({
+          byPaymentStatus: 404,
+          pinStatusByCid: { [CID]: rawPinRecord }
+        })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        await uut.settlementLedger.markSettled({
+          reference: 'ledger-fallback',
+          paymentTxid: PAYMENT_TXID,
+          claimTxid: CLAIM_TXID,
+          cid: CID,
+          filename: 'test.txt'
+        })
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.lengthOf(result.pins, 1)
+        const pin = result.pins[0]
+        assert.equal(pin.cid, CID)
+        assert.equal(pin.pinStatus, 'pinned')
+        assert.isTrue(pin.pinned)
+        assert.equal(pin.satsPaid, 4000)
+        assert.equal(pin.claimTxid, CLAIM_TXID)
+
+        // Internal bookkeeping / raw TX objects must never leak.
+        assert.notProperty(pin, 'pobTxDetails')
+        assert.notProperty(pin, 'claimTxDetails')
+        assert.notProperty(pin, 'downloadTries')
+        assert.notProperty(pin, 'nextRetryAt')
+        assert.notProperty(pin, 'claimTxids')
+        assert.notProperty(pin, 'pobTxids')
+        assert.notProperty(pin, 'tokensBurned')
+      })
+
+      it('should derive pinStatus rejected when validClaim is false, even if dataPinned is true', async () => {
+        stubPinService({ byPayment: { ...pinServiceDoc, validClaim: false, dataPinned: true } })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.equal(result.pins[0].pinStatus, 'rejected')
+        assert.isFalse(result.pins[0].validClaim)
+      })
+
+      it('should ignore a pin-service record linked to a different payment txid', async () => {
+        const otherTxid = 'ef'.repeat(32)
+        stubPinService({ byPayment: { ...pinServiceDoc, proofOfBurnTxid: otherTxid, paymentTxid: otherTxid } })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([undefined])
+
+        try {
+          await uut.getPinByPayment({ txid: PAYMENT_TXID })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 404)
+          assert.equal(err.code, 'PAYMENT_NOT_FOUND')
+        }
+      })
+    })
+
+    describe('no claim backed by the txid (404 PAYMENT_NOT_FOUND)', () => {
+      it('should return 404 PAYMENT_NOT_FOUND when the tx is unknown and nothing backs it', async () => {
+        stubPinService({ byPaymentStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([undefined])
+
+        try {
+          await uut.getPinByPayment({ txid: PAYMENT_TXID })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 404)
+          assert.equal(err.code, 'PAYMENT_NOT_FOUND')
+          assert.equal(err.message, `No pin claim is backed by payment txid ${PAYMENT_TXID}.`)
+        }
+      })
+
+      it('should return 404 for an old, confirmed payment that no claim backs', async () => {
+        stubPinService({ byPaymentStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([CONFIRMED_TX])
+
+        try {
+          await uut.getPinByPayment({ txid: PAYMENT_TXID })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 404)
+          assert.equal(err.code, 'PAYMENT_NOT_FOUND')
+        }
+      })
+
+      it('should fail open on a pin-service error (not 500) and still return 404', async () => {
+        stubPinService({ byPaymentStatus: 503 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([undefined])
+
+        try {
+          await uut.getPinByPayment({ txid: PAYMENT_TXID })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 404)
+          assert.equal(err.code, 'PAYMENT_NOT_FOUND')
+        }
+      })
+
+      it('should return an unstamped error (-> 500) when the chain lookup itself fails', async () => {
+        stubPinService({ byPaymentStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').rejects(new Error('socket hang up'))
+
+        try {
+          await uut.getPinByPayment({ txid: PAYMENT_TXID })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.isUndefined(err.status)
+          assert.include(err.message, `Could not fetch payment TX ${PAYMENT_TXID}`)
+        }
+      })
+    })
+
+    describe('payment observed but claim not settled (202)', () => {
+      it('should report claimPending for a payment that is ~3 seconds old', async () => {
+        stubPinService({ byPaymentStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([FRESH_TX])
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.isTrue(result.claimPending)
+        assert.isAbove(result.retryAfter, 0)
+        assert.equal(result.paymentTxid, PAYMENT_TXID)
+        assert.equal(result.payment.paymentTxid, PAYMENT_TXID)
+        assert.isFalse(result.payment.confirmed)
+        assert.isArray(result.pins)
+        assert.lengthOf(result.pins, 0)
+      })
+
+      it('should report claimPending for an async x402 claim still in the ledger', async () => {
+        stubPinService({ byPaymentStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([FRESH_TX])
+
+        await uut.settlementLedger.reservePayment({ reference: 'pending-claim', cid: CID, filename: 'test.txt' })
+        await uut.settlementLedger.markClaimPending({
+          reference: 'pending-claim',
+          paymentTxid: PAYMENT_TXID,
+          cid: CID,
+          filename: 'test.txt'
+        })
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.isTrue(result.claimPending)
+        assert.isAbove(result.retryAfter, 0)
+        assert.equal(result.cid, CID)
+        assert.lengthOf(result.pins, 0)
+      })
+
+      it('should report claimPending while the pin-service has no pin-status record yet for a settled ledger claim', async () => {
+        stubPinService({ byPaymentStatus: 404, pinStatusStatus: 404 })
+        sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([FRESH_TX])
+
+        await uut.settlementLedger.markSettled({
+          reference: 'broadcast-not-indexed',
+          paymentTxid: PAYMENT_TXID,
+          claimTxid: CLAIM_TXID,
+          cid: CID,
+          filename: 'test.txt'
+        })
+
+        const result = await uut.getPinByPayment({ txid: PAYMENT_TXID })
+
+        assert.isTrue(result.claimPending)
+        assert.lengthOf(result.pins, 0)
+      })
+    })
+
+    describe('pin-service URL handling', () => {
+      it('should skip the pin-service lookup when pinServiceUrl is not configured', async () => {
+        const orig = uut.config.pinServiceUrl
+        uut.config.pinServiceUrl = ''
+        try {
+          const getStub = sandbox.stub(uut.axios, 'get')
+          sandbox.stub(uut.adapters.wallet.bchWallet, 'getTxData').resolves([undefined])
+
+          try {
+            await uut.getPinByPayment({ txid: PAYMENT_TXID })
+            assert.fail('Unexpected code path')
+          } catch (err) {
+            assert.equal(err.status, 404)
+          }
+
+          assert.isFalse(getStub.called)
+        } finally {
+          uut.config.pinServiceUrl = orig
+        }
+      })
+    })
+  })
+
   describe('#generatePinClaim (x402 -> BCH pin claim wiring)', () => {
     const PAY_TO = '0x' + 'a'.repeat(40)
     const PAYER = '0x' + 'b'.repeat(40)
